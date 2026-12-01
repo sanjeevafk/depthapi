@@ -53,7 +53,7 @@ def _prepare_hotpotqa(out_dir: Path, seed: int = 42, target_corpus_size: int = 1
     if manifest_path.exists() and (out_dir / "track_b_250.json").exists() and (out_dir / "hotpotqa_track_a.json").exists():
         return json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    ds = load_dataset("hotpot_qa", "distractor", split="validation")
+    ds = load_dataset("hotpotqa/hotpot_qa", "distractor", split="validation")
     rows = list(ds)
     rng = random.Random(seed)
     indices = list(range(len(rows)))
