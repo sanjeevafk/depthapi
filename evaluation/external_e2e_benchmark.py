@@ -182,9 +182,8 @@ async def bulk_load_db(
             }
         )
 
-    # 2. Batch-embed all chunks at 768d
-    use_fp16 = "pplx-embed" in model_name
-    model = get_local_transformer(model_name, max_seq_length=512, fp16=use_fp16)
+    # 2. Batch-embed all chunks at 768d (match embed_texts cache key fp16=None)
+    model = get_local_transformer(model_name, max_seq_length=512)
     if model is None:
         raise RuntimeError(f"Could not load embedder {model_name}")
     t0 = time.perf_counter()
@@ -357,6 +356,8 @@ async def retrieve_phase(
         finally:
             await pg_adapter.close_pool()
 
+        get_local_transformer.cache_clear()
+        get_reranker_service.cache_clear()
         gc.collect()
         try:
             import torch
