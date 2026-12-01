@@ -159,68 +159,75 @@ async def _store_document(
 
     if graph is not None:
         try:
-            concept_id_map: dict[str, UUID] = {}
-            concept_rows = []
-            for concept in graph.concepts:
-                c_id = uuid5(NAMESPACE_URL, f"concept:{resolved_collection_id}:{concept.name.lower()}")
-                concept_id_map[concept.name.lower()] = c_id
-                concept_rows.append((
-                    c_id,
-                    resolved_collection_id,
-                    concept.name,
-                    concept.concept_type,
-                    concept.description,
-                    json.dumps(concept.metadata),
-                ))
-            if concept_rows:
-                await conn.executemany(
-                    """INSERT INTO knowledge_concepts (id, collection_id, name, concept_type, description, metadata)
-                       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-                       ON CONFLICT (collection_id, name) DO UPDATE
-                       SET metadata = knowledge_concepts.metadata || EXCLUDED.metadata""",
-                    concept_rows,
-                )
+            async with conn.transaction():
+                concept_id_map: dict[str, UUID] = {}
+                concept_by_id: dict[UUID, tuple[Any, ...]] = {}
+                for concept in graph.concepts:
+                    norm_name = concept.name.strip().lower()
+                    c_id = uuid5(NAMESPACE_URL, f"concept:{resolved_collection_id}:{norm_name}")
+                    concept_id_map[norm_name] = c_id
+                    if c_id not in concept_by_id:
+                        concept_by_id[c_id] = (
+                            c_id,
+                            resolved_collection_id,
+                            concept.name.strip(),
+                            concept.concept_type,
+                            concept.description,
+                            json.dumps(concept.metadata),
+                        )
+                concept_rows = [concept_by_id[k] for k in sorted(concept_by_id)]
+                if concept_rows:
+                    await conn.executemany(
+                        """INSERT INTO knowledge_concepts (id, collection_id, name, concept_type, description, metadata)
+                           VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                           ON CONFLICT (id) DO UPDATE
+                           SET metadata = knowledge_concepts.metadata || EXCLUDED.metadata""",
+                        concept_rows,
+                    )
 
-            edge_rows = []
-            for edge in graph.edges:
-                src_id = concept_id_map.get(edge.source_concept.lower())
-                tgt_id = concept_id_map.get(edge.target_concept.lower())
-                if src_id and tgt_id:
-                    edge_id = uuid5(NAMESPACE_URL, f"edge:{resolved_collection_id}:{src_id}:{tgt_id}:{edge.relation_type}")
-                    edge_rows.append((
-                        edge_id,
-                        resolved_collection_id,
-                        src_id,
-                        tgt_id,
-                        edge.relation_type,
-                        edge.weight,
-                        json.dumps(edge.metadata),
-                    ))
-            if edge_rows:
-                await conn.executemany(
-                    """INSERT INTO knowledge_edges (id, collection_id, source_concept_id, target_concept_id, relation_type, weight, metadata)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-                       ON CONFLICT (collection_id, source_concept_id, target_concept_id, relation_type) DO UPDATE
-                       SET weight = EXCLUDED.weight""",
-                    edge_rows,
-                )
+                edge_by_id: dict[UUID, tuple[Any, ...]] = {}
+                for edge in graph.edges:
+                    src_id = concept_id_map.get(edge.source_concept.strip().lower())
+                    tgt_id = concept_id_map.get(edge.target_concept.strip().lower())
+                    if src_id and tgt_id:
+                        edge_id = uuid5(NAMESPACE_URL, f"edge:{resolved_collection_id}:{src_id}:{tgt_id}:{edge.relation_type}")
+                        edge_by_id[edge_id] = (
+                            edge_id,
+                            resolved_collection_id,
+                            src_id,
+                            tgt_id,
+                            edge.relation_type,
+                            edge.weight,
+                            json.dumps(edge.metadata),
+                        )
+                edge_rows = [edge_by_id[k] for k in sorted(edge_by_id)]
+                if edge_rows:
+                    await conn.executemany(
+                        """INSERT INTO knowledge_edges (id, collection_id, source_concept_id, target_concept_id, relation_type, weight, metadata)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                           ON CONFLICT (id) DO UPDATE
+                           SET weight = EXCLUDED.weight""",
+                        edge_rows,
+                    )
 
-            link_rows = []
-            for link in graph.chunk_links:
-                c_id = concept_id_map.get(link.concept_name.lower())
-                if c_id:
-                    link_rows.append((
-                        document_id,
-                        link.chunk_index,
-                        c_id,
-                        link.confidence,
-                        json.dumps(link.metadata),
-                    ))
-            if link_rows:
-                await conn.executemany(
-                    """SELECT link_chunk_to_concept($1, $2, $3, $4, $5::jsonb)""",
-                    link_rows,
-                )
+                link_rows = []
+                seen_links: set[tuple[int, UUID]] = set()
+                for link in graph.chunk_links:
+                    c_id = concept_id_map.get(link.concept_name.strip().lower())
+                    if c_id and (link.chunk_index, c_id) not in seen_links:
+                        seen_links.add((link.chunk_index, c_id))
+                        link_rows.append((
+                            document_id,
+                            link.chunk_index,
+                            c_id,
+                            link.confidence,
+                            json.dumps(link.metadata),
+                        ))
+                if link_rows:
+                    await conn.executemany(
+                        """SELECT link_chunk_to_concept($1, $2, $3, $4, $5::jsonb)""",
+                        link_rows,
+                    )
         except Exception as g_exc:
             log.warning("Concept graph upsert skipped or encountered error: %s", g_exc)
 

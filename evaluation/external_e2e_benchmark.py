@@ -121,6 +121,15 @@ async def bulk_load_db(
     """Bulk chunk, batch-embed (768d), extract graph, and persist into Postgres via _store_document."""
     conn_init = await asyncpg.connect(dsn)
     try:
+        await conn_init.execute(
+            """
+            INSERT INTO api_keys (id, key_hash, plan, monthly_token_budget)
+            VALUES ($1, encode(digest($2, 'sha256'), 'hex'), 'enterprise', 0)
+            ON CONFLICT (key_hash) DO UPDATE SET id = EXCLUDED.id;
+            """,
+            DEV_API_KEY_UUID,
+            DEV_API_KEY_RAW,
+        )
         existing_cnt = await conn_init.fetchval("SELECT count(*) FROM knowledge_chunks")
         if existing_cnt and existing_cnt >= len(corpus) * 0.9:
             print(f"[DB {dsn.rsplit('/', 1)[-1]}] Already loaded ({existing_cnt} chunks). Building title map...")
