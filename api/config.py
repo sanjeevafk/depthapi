@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     reranker_model: str = "BAAI/bge-reranker-base"
     reranker_fp16: bool = True
     reranker_max_length: int = 384
-    rerank_top_k: int = 25
+    rerank_top_k: int = 10
     rerank_blend_alpha: float = 0.5
 
     # Retrieval strategy: dense-first with hybrid fallback
