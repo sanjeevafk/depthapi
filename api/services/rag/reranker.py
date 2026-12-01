@@ -8,21 +8,47 @@ import logging
 import os
 from typing import Any
 
+from api.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 
 class RerankerService:
-    def __init__(self, model_name: str | None = None):
-        self.model_name = model_name or os.getenv("RAG_RERANKER_MODEL", "BAAI/bge-reranker-base")
+    def __init__(
+        self,
+        model_name: str | None = None,
+        fp16: bool | None = None,
+        max_length: int | None = None,
+    ):
+        settings = get_settings()
+        self.model_name = (
+            model_name
+            or os.getenv("RAG_RERANKER_MODEL")
+            or getattr(settings, "reranker_model", "BAAI/bge-reranker-base")
+        )
+        self.fp16 = getattr(settings, "reranker_fp16", True) if fp16 is None else fp16
+        self.max_length = getattr(settings, "reranker_max_length", 384) if max_length is None else max_length
         self.model: Any = None
 
     def _ensure_model(self) -> Any:
         if self.model is None:
             try:
+                import torch
                 from sentence_transformers import CrossEncoder
 
-                self.model = CrossEncoder(self.model_name)
-                logger.info("Loaded reranker model %s", self.model_name)
+                kwargs: dict[str, Any] = {}
+                if self.max_length:
+                    kwargs["max_length"] = self.max_length
+                if self.fp16 and torch.cuda.is_available():
+                    kwargs["model_kwargs"] = {"torch_dtype": torch.float16}
+                try:
+                    self.model = CrossEncoder(self.model_name, **kwargs)
+                except TypeError:
+                    kwargs.pop("model_kwargs", None)
+                    self.model = CrossEncoder(self.model_name, **kwargs)
+                    if self.fp16 and torch.cuda.is_available() and hasattr(self.model, "model"):
+                        self.model.model.half()
+                logger.info("Loaded reranker model %s (fp16=%s, max_length=%s)", self.model_name, self.fp16, self.max_length)
             except Exception as exc:
                 logger.warning("Failed to load reranker model %s: %s", self.model_name, exc)
                 return None
@@ -43,24 +69,26 @@ class RerankerService:
             return candidates[:top_n]
 
         try:
-            # Prepare pairs for cross-encoder
             pairs = [[query, c.get("content", "")] for c in candidates]
-
-            # Run inference in a thread to avoid blocking asyncio loop
             scores = await asyncio.to_thread(model.predict, pairs)
 
-            # Attach scores and sort
+            scored: list[dict[str, Any]] = []
             for i, candidate in enumerate(candidates):
-                candidate["rerank_score"] = float(scores[i])
+                item = dict(candidate)
+                item["rerank_score"] = float(scores[i])
+                scored.append(item)
 
-            sorted_candidates = sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)
-            return sorted_candidates[:top_n]
+            scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+            return scored[:top_n]
         except Exception as exc:
             logger.warning("Rerank inference failed: %s", exc)
             return candidates[:top_n]
 
 
 @functools.cache
-def get_reranker_service(model_name: str | None = None) -> RerankerService:
-    return RerankerService(model_name=model_name)
-
+def get_reranker_service(
+    model_name: str | None = None,
+    fp16: bool | None = None,
+    max_length: int | None = None,
+) -> RerankerService:
+    return RerankerService(model_name=model_name, fp16=fp16, max_length=max_length)

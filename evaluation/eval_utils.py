@@ -67,6 +67,11 @@ def call_evaluator_model(
             raise RuntimeError("GROQ_API_KEY is required when EVALUATOR_PROVIDER=groq")
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    elif provider == "local":
+        base = (os.environ.get("EVALUATOR_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:8001/v1").rstrip("/")
+        key = os.environ.get("EVALUATOR_API_KEY") or "local"
+        url = f"{base}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     else:
         raise RuntimeError(f"Unsupported EVALUATOR_PROVIDER: {provider}")
 

@@ -32,52 +32,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from api.services.rag.embeddings import DEFAULT_LOCAL_MODEL, embed_texts, get_local_transformer
+from api.services.rag.embeddings import (
+    DEFAULT_LOCAL_MODEL,
+    _encode_with_local_model,
+    embed_texts,
+    get_local_transformer,
+)
 from api.services.rag.graph.concept_extractor import extract_concepts_and_edges
-
-
-class _PplxContextEmbedder:
-    """Adapter for perplexity-ai/pplx-embed-v2-context-* (transformers custom code).
-
-    Queries go through `encode_queries`, documents through `encode` (each as a
-    single-chunk list). The model does not truncate, so inputs are cut to
-    `max_seq_length` tokens here.
-    """
-
-    def __init__(self, model_name: str, max_seq_length: int | None = 512):
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.model = AutoModel.from_pretrained(model_name, trust_remote_code=True).to(device).eval()
-        # The model's lazy `tokenizer` property fails on some transformers versions
-        # (surfacing as a misleading AttributeError), so load and inject it explicitly.
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True, padding_side="right")
-        self.model.tokenizer = self.tokenizer
-        self.max_seq_length = max_seq_length
-
-    def half(self) -> None:
-        self.model.half()
-
-    def _truncate(self, text: str) -> str:
-        limit = self.max_seq_length
-        if not limit:
-            return text
-        if self.tokenizer is None:
-            return text[: limit * 4]
-        ids = self.tokenizer(text, add_special_tokens=False, truncation=True, max_length=limit)["input_ids"]
-        return self.tokenizer.decode(ids) if len(ids) >= limit else text
-
-    def encode(self, texts: list[str], batch_size: int = 16, show_progress_bar: bool = False,
-               normalize_embeddings: bool = True, is_query: bool = False) -> np.ndarray:
-        import torch
-
-        chunks = [[self._truncate(t) or " "] for t in texts]
-        fn = self.model.encode_queries if is_query else self.model.encode
-        with torch.inference_mode():
-            out = fn(chunks, batch_size=batch_size, normalize_embeddings=normalize_embeddings,
-                     show_progress_bar=show_progress_bar)
-        return np.stack([np.asarray(o, dtype=np.float32)[0] for o in out])
 
 
 def _encode_texts(
@@ -86,25 +47,30 @@ def _encode_texts(
     batch_size: int = 32,
     dim: int | None = None,
     is_query: bool = False,
+    model_name: str = "",
 ) -> np.ndarray:
-    """Embed texts using local SentenceTransformer when available, else API/hash embed_texts."""
+    """Embed texts using local model adapter when available, else API/hash embed_texts."""
     if model is not None:
-        kwargs = {"is_query": is_query} if isinstance(model, _PplxContextEmbedder) else {}
-        embs = model.encode(
-            texts, batch_size=batch_size, show_progress_bar=len(texts) > 32, normalize_embeddings=True, **kwargs
+        return _encode_with_local_model(
+            model,
+            model_name or DEFAULT_LOCAL_MODEL,
+            texts,
+            is_query=is_query,
+            batch_size=batch_size,
+            dim=dim,
+            show_progress_bar=len(texts) > 32,
         )
-        arr = np.array(embs, dtype=np.float32)
-    else:
-        vectors: list[list[float]] = []
 
-        async def _run() -> None:
-            for i in range(0, len(texts), batch_size):
-                batch = texts[i : i + batch_size]
-                literals = await embed_texts(batch)
-                vectors.extend(json.loads(lit) for lit in literals)
+    vectors: list[list[float]] = []
 
-        asyncio.run(_run())
-        arr = np.array(vectors, dtype=np.float32)
+    async def _run() -> None:
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            literals = await embed_texts(batch, is_query=is_query)
+            vectors.extend(json.loads(lit) for lit in literals)
+
+    asyncio.run(_run())
+    arr = np.array(vectors, dtype=np.float32)
 
     if dim is not None and arr.shape[1] > dim:
         arr = arr[:, :dim]
@@ -364,6 +330,7 @@ def evaluate(
     cache_path: Path | None = None,
     enable_rerank: bool = False,
     model_name: str | None = None,
+    reranker_model: str | None = None,
     dim: int | None = None,
     fp16: bool = False,
     skip_graph: bool = False,
@@ -389,10 +356,7 @@ def evaluate(
         except Exception:
             corpus_emb_matrix = None
 
-    if "pplx-embed" in resolved_model:
-        model = _PplxContextEmbedder(resolved_model, max_seq_length)
-    else:
-        model = get_local_transformer(resolved_model)
+    model = get_local_transformer(resolved_model, max_seq_length=max_seq_length, fp16=fp16)
     if model is None and model_name:
         raise RuntimeError(f"Could not load requested --model {model_name!r}; refusing to fall back silently.")
     if (
@@ -417,7 +381,9 @@ def evaluate(
     if corpus_emb_matrix is None:
         corpus_texts = [corpus[did] for did in doc_ids]
         t0 = time.perf_counter()
-        corpus_emb_matrix = _encode_texts(corpus_texts, model, batch_size=batch_size, dim=dim)
+        corpus_emb_matrix = _encode_texts(
+            corpus_texts, model, batch_size=batch_size, dim=dim, model_name=resolved_model
+        )
         if fp16:
             corpus_emb_matrix = corpus_emb_matrix.astype(np.float16)
         mode_label = "local SentenceTransformer" if model is not None else "API/fallback embed_texts"
@@ -465,7 +431,7 @@ def evaluate(
     if enable_rerank:
         from api.services.rag.reranker import get_reranker_service
 
-        reranker = get_reranker_service()
+        reranker = get_reranker_service(model_name=reranker_model)
 
     strategies = ["dense", "lexical", "hybrid_rrf"]
     if not skip_graph:
@@ -483,7 +449,9 @@ def evaluate(
 
         # 1. Dense retrieval
         t_start = time.perf_counter()
-        q_emb = _encode_texts([query_text], model, batch_size=1, dim=dim, is_query=True)[0]
+        q_emb = _encode_texts(
+            [query_text], model, batch_size=1, dim=dim, is_query=True, model_name=resolved_model
+        )[0]
         # Cosine similarity is dot product because vectors are normalized
         dense_scores = np.dot(corpus_emb_matrix, q_emb)
         dense_top_indices = np.argsort(-dense_scores)[:40]
@@ -596,6 +564,7 @@ def main():
     parser.add_argument("--limit-docs", type=int, default=1000, help="Max documents (0 for full)")
     parser.add_argument("--limit-queries", type=int, default=100, help="Max queries (0 for full)")
     parser.add_argument("--rerank", action="store_true", help="Include cross-encoder reranker")
+    parser.add_argument("--reranker-model", type=str, default=None, help="CrossEncoder model override")
     parser.add_argument("--model", type=str, default=None, help="Embedding model name (defaults to EMBEDDING_MODEL setting)")
     parser.add_argument("--dim", type=int, default=None, help="Optional Matryoshka truncation dimension (e.g. 256)")
     parser.add_argument("--batch-size", type=int, default=16, help="Embedding batch size")
@@ -654,6 +623,7 @@ def main():
             cache_path=cache_path,
             enable_rerank=args.rerank,
             model_name=args.model,
+            reranker_model=args.reranker_model,
             dim=args.dim,
             fp16=args.fp16,
             skip_graph=args.skip_graph,

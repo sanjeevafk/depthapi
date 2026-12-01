@@ -111,3 +111,8 @@ depthapi-pivot.md
 # Rust build artifacts
 target/
 
+# Autoresearch experiment log & Colab bundles
+results.tsv
+*.bundle
+
+

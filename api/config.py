@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     openai_base_url: str = ""
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: int = 60
+    llm_max_tokens: int = 512
 
     # Local LLM fallback (Ollama, vLLM, llama.cpp)
     local_llm_base_url: str = ""
@@ -29,6 +30,15 @@ class Settings(BaseSettings):
     embedding_provider: str = "local"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 768
+    embedding_max_seq_length: int = 512
+    embedding_strict: bool = False
+
+    # Reranker
+    reranker_model: str = "BAAI/bge-reranker-base"
+    reranker_fp16: bool = True
+    reranker_max_length: int = 384
+    rerank_top_k: int = 25
+    rerank_blend_alpha: float = 0.0
 
     # Retrieval strategy: dense-first with hybrid fallback
     dense_hit_min_results: int = 5
@@ -36,6 +46,8 @@ class Settings(BaseSettings):
     rerank_skip_similarity: float = 0.8
     rrf_dense_weight: float = 1.5
     rrf_lexical_weight: float = 0.5
+    graph_weight: float = 0.25
+    crag_insufficient_threshold: float | None = None
 
     # Query-result cache (Redis) and per-key daily token quotas
     query_cache_ttl_seconds: int = 3600

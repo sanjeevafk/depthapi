@@ -1,5 +1,6 @@
 """Single, mode-free RAG query endpoint with OKF cognitive depth tuning."""
 import asyncio
+import inspect
 import json
 import logging
 from typing import Any
@@ -80,6 +81,14 @@ def _confidence_from_scores(contexts: list[dict[str, Any]]) -> str:
     if top < 0.020:
         return "medium"
     return "high"
+
+
+async def _embed_query_text(query_text: str) -> list[str]:
+    """Call embed_texts with is_query=True when supported (preserving 1-arg test mocks)."""
+    sig = inspect.signature(embed_texts)
+    if "is_query" in sig.parameters:
+        return await embed_texts([query_text], is_query=True)
+    return await embed_texts([query_text])
 
 
 def _build_citations(ordered_contexts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -176,11 +185,11 @@ async def _prepare_query(
             except Exception as exc:
                 log.warning("Cached payload invalid, treating as miss: %s", exc)
 
-    async def _embed_query() -> list[float] | None:
+    async def _embed_query() -> str | None:
         if req.depth in (1, 2):
             return None
         try:
-            embs = await embed_texts([clean_query])
+            embs = await _embed_query_text(clean_query)
             return embs[0] if embs else None
         except Exception as exc:
             log.warning("Concurrent embedding failed: %s", exc)
@@ -313,7 +322,7 @@ async def _retrieve(
                     pass
 
             embed_res, _ = await asyncio.gather(
-                embed_texts([clean_query]),
+                _embed_query_text(clean_query),
                 _acquire_conn(),
             )
             query_embedding = embed_res[0]
@@ -346,7 +355,7 @@ async def _retrieve(
             }
             if effective_hops > 0:
                 params["graph_hops"] = effective_hops
-                params["graph_weight"] = 0.25
+                params["graph_weight"] = getattr(settings, "graph_weight", 0.25)
                 params["dense_weight"] = settings.rrf_dense_weight
                 params["lexical_weight"] = settings.rrf_lexical_weight
                 rpc_fn = (
@@ -412,7 +421,21 @@ async def _retrieve(
     if should_rerank and contexts:
         try:
             top_n = 7 if req.depth == 5 else 5
-            contexts = await get_reranker_service().rerank(clean_query, contexts, top_n=top_n)
+            prior_rank = {id(c): i for i, c in enumerate(contexts)}
+            reranked = await get_reranker_service().rerank(clean_query, contexts, top_n=len(contexts))
+            blend_alpha = getattr(get_settings(), "rerank_blend_alpha", 0.0)
+            if blend_alpha > 0.0 and len(reranked) > 1:
+                ce_rank = {id(c): i for i, c in enumerate(reranked)}
+                # Match by content/document_id fallback if reranker copied dicts
+                by_key = {(c.get("document_id"), c.get("content")): i for i, c in enumerate(contexts)}
+                reranked = sorted(
+                    reranked,
+                    key=lambda c: (1.0 - blend_alpha) * (1.0 / (60.0 + ce_rank.get(id(c), 0) + 1))
+                    + blend_alpha
+                    * (1.0 / (60.0 + by_key.get((c.get("document_id"), c.get("content")), len(contexts)) + 1)),
+                    reverse=True,
+                )
+            contexts = reranked[:top_n]
             rerank_applied = True
             if negative_terms and contexts:
                 norm_negs = [t.lower() for t in negative_terms]
@@ -430,20 +453,37 @@ async def _retrieve(
     # Evaluate retrieval confidence (CRAG - Corrective RAG gating).
     # Score scales differ by source: cosine similarity (~0.3-1.0) for dense
     # hits versus small RRF-fused scores for hybrid/graph retrieval.
+    settings = get_settings()
     confidence = "high"
+    crag_cutoff = getattr(settings, "crag_insufficient_threshold", None)
     if not contexts:
         confidence = "insufficient"
     elif any("rerank_score" in c for c in contexts):
         max_score = max(c.get("rerank_score", -999.0) for c in contexts)
-        if max_score < -2.0:
+        if crag_cutoff is not None and max_score < crag_cutoff:
+            confidence = "insufficient"
+        elif max_score < -2.0:
             confidence = "low"
         elif max_score < 0.0:
             confidence = "medium"
     elif any("score" in c for c in contexts):
         confidence = _confidence_from_scores(contexts)
+        if crag_cutoff is not None and any(c.get("match_source") == "dense" for c in contexts):
+            top_dense = max((c.get("score") or 0.0) for c in contexts)
+            if top_dense < crag_cutoff:
+                confidence = "insufficient"
+
+    # Cap context count *before* U-shaped reordering when local-only throttling applies,
+    # so rank-1 evidence is preserved instead of sliced off after reordering.
+    contexts_for_prompt = contexts
+    has_primary_openai = bool(settings.openai_api_key.get_secret_value())
+    if not has_primary_openai and settings.local_llm_base_url:
+        cap = getattr(settings, "local_llm_max_context_chunks", 0)
+        if cap and cap > 0:
+            contexts_for_prompt = contexts[:cap]
 
     # Apply Lost-in-the-Middle U-shaped ordering before prompt synthesis
-    ordered_contexts = reorder_lost_in_the_middle(contexts)
+    ordered_contexts = reorder_lost_in_the_middle(contexts_for_prompt)
 
     response_metadata = {
         "depth": req.depth,

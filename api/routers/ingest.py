@@ -65,6 +65,180 @@ def _chunk_document(
     return chunks
 
 
+async def _store_document(
+    conn: Any,
+    *,
+    raw_text: str,
+    content_hash: str,
+    document_id: UUID,
+    collection_id: UUID,
+    owner_id: UUID,
+    filename: str | None,
+    source_url: str | None,
+    collection_name: str | None,
+    user_metadata: dict[str, Any],
+    chunks: list[ChunkData],
+    embeddings: list[str],
+    graph: Any,
+    queue_id: UUID | None = None,
+) -> IngestResponse:
+    """Persist a single pre-chunked, pre-embedded document and concept graph inside a DB connection."""
+    resolved_queue_id = queue_id or uuid4()
+    encoded_metadata = json.dumps(user_metadata)
+
+    collection = await conn.fetchrow(
+        """INSERT INTO knowledge_collections (id, api_key_id, name, metadata)
+           VALUES ($1, $2, $3, $4::jsonb)
+           ON CONFLICT (id) DO UPDATE SET name = knowledge_collections.name
+           WHERE knowledge_collections.api_key_id = EXCLUDED.api_key_id
+           RETURNING id""",
+        collection_id,
+        owner_id,
+        collection_name or "default",
+        encoded_metadata,
+    )
+    if collection is None:
+        raise HTTPException(403, "Collection belongs to a different API key")
+
+    resolved_collection_id = collection["id"]
+
+    existing_doc = await conn.fetchrow(
+        """SELECT id FROM knowledge_documents
+           WHERE collection_id = $1 AND content_hash = $2
+           LIMIT 1""",
+        resolved_collection_id,
+        content_hash,
+    )
+    if existing_doc is not None:
+        doc_id_str = str(existing_doc["id"])
+        return IngestResponse(
+            collection_id=str(resolved_collection_id),
+            document_id=doc_id_str,
+            queue_id=doc_id_str,
+            status="complete",
+        )
+
+    await conn.execute(
+        """INSERT INTO knowledge_documents (
+            id, collection_id, filename, source_url, content, content_hash, metadata
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)""",
+        document_id,
+        resolved_collection_id,
+        filename,
+        source_url,
+        raw_text,
+        content_hash,
+        encoded_metadata,
+    )
+
+    chunk_rows = []
+    for chunk, embedding in zip(chunks, embeddings):
+        chunk_metadata = {
+            **user_metadata,
+            "source_content_hash": content_hash,
+            "content_hash": chunk.content_hash,
+        }
+        chunk_rows.append((
+            document_id,
+            chunk.chunk_order,
+            chunk.content,
+            chunk.token_count,
+            embedding,
+            json.dumps(chunk_metadata),
+            chunk.section_title,
+            chunk.content_hash,
+        ))
+
+    if chunk_rows:
+        await conn.executemany(
+            """INSERT INTO knowledge_chunks (
+                document_id, chunk_order, content, token_count, embedding, metadata, section_title, chunk_hash
+            ) VALUES ($1, $2, $3, $4, $5::vector, $6::jsonb, $7, $8)""",
+            chunk_rows,
+        )
+
+    if graph is not None:
+        try:
+            concept_id_map: dict[str, UUID] = {}
+            concept_rows = []
+            for concept in graph.concepts:
+                c_id = uuid5(NAMESPACE_URL, f"concept:{resolved_collection_id}:{concept.name.lower()}")
+                concept_id_map[concept.name.lower()] = c_id
+                concept_rows.append((
+                    c_id,
+                    resolved_collection_id,
+                    concept.name,
+                    concept.concept_type,
+                    concept.description,
+                    json.dumps(concept.metadata),
+                ))
+            if concept_rows:
+                await conn.executemany(
+                    """INSERT INTO knowledge_concepts (id, collection_id, name, concept_type, description, metadata)
+                       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                       ON CONFLICT (collection_id, name) DO UPDATE
+                       SET metadata = knowledge_concepts.metadata || EXCLUDED.metadata""",
+                    concept_rows,
+                )
+
+            edge_rows = []
+            for edge in graph.edges:
+                src_id = concept_id_map.get(edge.source_concept.lower())
+                tgt_id = concept_id_map.get(edge.target_concept.lower())
+                if src_id and tgt_id:
+                    edge_id = uuid5(NAMESPACE_URL, f"edge:{resolved_collection_id}:{src_id}:{tgt_id}:{edge.relation_type}")
+                    edge_rows.append((
+                        edge_id,
+                        resolved_collection_id,
+                        src_id,
+                        tgt_id,
+                        edge.relation_type,
+                        edge.weight,
+                        json.dumps(edge.metadata),
+                    ))
+            if edge_rows:
+                await conn.executemany(
+                    """INSERT INTO knowledge_edges (id, collection_id, source_concept_id, target_concept_id, relation_type, weight, metadata)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                       ON CONFLICT (collection_id, source_concept_id, target_concept_id, relation_type) DO UPDATE
+                       SET weight = EXCLUDED.weight""",
+                    edge_rows,
+                )
+
+            link_rows = []
+            for link in graph.chunk_links:
+                c_id = concept_id_map.get(link.concept_name.lower())
+                if c_id:
+                    link_rows.append((
+                        document_id,
+                        link.chunk_index,
+                        c_id,
+                        link.confidence,
+                        json.dumps(link.metadata),
+                    ))
+            if link_rows:
+                await conn.executemany(
+                    """SELECT link_chunk_to_concept($1, $2, $3, $4, $5::jsonb)""",
+                    link_rows,
+                )
+        except Exception as g_exc:
+            log.warning("Concept graph upsert skipped or encountered error: %s", g_exc)
+
+    await conn.execute(
+        """INSERT INTO knowledge_ingestion_queue (id, document_id, status)
+           VALUES ($1, $2, 'complete')""",
+        resolved_queue_id,
+        document_id,
+    )
+
+    return IngestResponse(
+        collection_id=str(resolved_collection_id),
+        document_id=str(document_id),
+        queue_id=str(resolved_queue_id),
+        status="complete",
+    )
+
+
 async def _process_and_store_document(
     raw_text: str,
     document_id: UUID,
@@ -110,8 +284,6 @@ async def _process_and_store_document(
         except Exception as exc:
             log.debug("Pre-txn idempotency check skipped: %s", exc)
 
-    resolved_collection_id = collection_id
-
     # CPU-bound chunking + network-bound embeddings run outside the transaction.
     chunks = await asyncio.to_thread(_chunk_document, raw_text, source_url)
 
@@ -133,164 +305,27 @@ async def _process_and_store_document(
     try:
         async with get_pool().acquire() as conn:
             async with conn.transaction():
-                encoded_metadata = json.dumps(user_metadata)
-
-                collection = await conn.fetchrow(
-                    """INSERT INTO knowledge_collections (id, api_key_id, name, metadata)
-                       VALUES ($1, $2, $3, $4::jsonb)
-                       ON CONFLICT (id) DO UPDATE SET name = knowledge_collections.name
-                       WHERE knowledge_collections.api_key_id = EXCLUDED.api_key_id
-                       RETURNING id""",
-                    collection_id,
-                    owner_id,
-                    collection_name or "default",
-                    encoded_metadata,
-                )
-                if collection is None:
-                    raise HTTPException(403, "Collection belongs to a different API key")
-
-                resolved_collection_id = collection["id"]
-
-                existing_doc = await conn.fetchrow(
-                    """SELECT id FROM knowledge_documents
-                       WHERE collection_id = $1 AND content_hash = $2
-                       LIMIT 1""",
-                    resolved_collection_id,
-                    content_hash,
-                )
-                if existing_doc is not None:
-                    doc_id_str = str(existing_doc["id"])
-                    return IngestResponse(
-                        collection_id=str(resolved_collection_id),
-                        document_id=doc_id_str,
-                        queue_id=doc_id_str,
-                        status="complete",
-                    )
-
-                await conn.execute(
-                    """INSERT INTO knowledge_documents (
-                        id, collection_id, filename, source_url, content, content_hash, metadata
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)""",
-                    document_id,
-                    resolved_collection_id,
-                    filename,
-                    source_url,
-                    raw_text,
-                    content_hash,
-                    encoded_metadata,
-                )
-
-                chunk_rows = []
-                for chunk, embedding in zip(chunks, embeddings):
-                    chunk_metadata = {
-                        **user_metadata,
-                        "source_content_hash": content_hash,
-                        "content_hash": chunk.content_hash,
-                    }
-                    chunk_rows.append((
-                        document_id,
-                        chunk.chunk_order,
-                        chunk.content,
-                        chunk.token_count,
-                        embedding,
-                        json.dumps(chunk_metadata),
-                        chunk.section_title,
-                        chunk.content_hash,
-                    ))
-
-                if chunk_rows:
-                    await conn.executemany(
-                        """INSERT INTO knowledge_chunks (
-                            document_id, chunk_order, content, token_count, embedding, metadata, section_title, chunk_hash
-                        ) VALUES ($1, $2, $3, $4, $5::vector, $6::jsonb, $7, $8)""",
-                        chunk_rows,
-                    )
-
-                if graph is not None:
-                    try:
-                        concept_id_map: dict[str, UUID] = {}
-                        concept_rows = []
-                        for concept in graph.concepts:
-                            c_id = uuid5(NAMESPACE_URL, f"concept:{resolved_collection_id}:{concept.name.lower()}")
-                            concept_id_map[concept.name.lower()] = c_id
-                            concept_rows.append((
-                                c_id,
-                                resolved_collection_id,
-                                concept.name,
-                                concept.concept_type,
-                                concept.description,
-                                json.dumps(concept.metadata),
-                            ))
-                        if concept_rows:
-                            await conn.executemany(
-                                """INSERT INTO knowledge_concepts (id, collection_id, name, concept_type, description, metadata)
-                                   VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-                                   ON CONFLICT (collection_id, name) DO UPDATE
-                                   SET metadata = knowledge_concepts.metadata || EXCLUDED.metadata""",
-                                concept_rows,
-                            )
-
-                        edge_rows = []
-                        for edge in graph.edges:
-                            src_id = concept_id_map.get(edge.source_concept.lower())
-                            tgt_id = concept_id_map.get(edge.target_concept.lower())
-                            if src_id and tgt_id:
-                                edge_id = uuid5(NAMESPACE_URL, f"edge:{resolved_collection_id}:{src_id}:{tgt_id}:{edge.relation_type}")
-                                edge_rows.append((
-                                    edge_id,
-                                    resolved_collection_id,
-                                    src_id,
-                                    tgt_id,
-                                    edge.relation_type,
-                                    edge.weight,
-                                    json.dumps(edge.metadata),
-                                ))
-                        if edge_rows:
-                            await conn.executemany(
-                                """INSERT INTO knowledge_edges (id, collection_id, source_concept_id, target_concept_id, relation_type, weight, metadata)
-                                   VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-                                   ON CONFLICT (collection_id, source_concept_id, target_concept_id, relation_type) DO UPDATE
-                                   SET weight = EXCLUDED.weight""",
-                                edge_rows,
-                            )
-
-                        link_rows = []
-                        for link in graph.chunk_links:
-                            c_id = concept_id_map.get(link.concept_name.lower())
-                            if c_id:
-                                link_rows.append((
-                                    document_id,
-                                    link.chunk_index,
-                                    c_id,
-                                    link.confidence,
-                                    json.dumps(link.metadata),
-                                ))
-                        if link_rows:
-                            await conn.executemany(
-                                """SELECT link_chunk_to_concept($1, $2, $3, $4, $5::jsonb)""",
-                                link_rows,
-                            )
-                    except Exception as g_exc:
-                        log.warning("Concept graph upsert skipped or encountered error: %s", g_exc)
-
-                await conn.execute(
-                    """INSERT INTO knowledge_ingestion_queue (id, document_id, status)
-                       VALUES ($1, $2, 'complete')""",
-                    queue_id,
-                    document_id,
+                return await _store_document(
+                    conn,
+                    raw_text=raw_text,
+                    content_hash=content_hash,
+                    document_id=document_id,
+                    collection_id=collection_id,
+                    owner_id=owner_id,
+                    filename=filename,
+                    source_url=source_url,
+                    collection_name=collection_name,
+                    user_metadata=user_metadata,
+                    chunks=chunks,
+                    embeddings=embeddings,
+                    graph=graph,
+                    queue_id=queue_id,
                 )
 
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(503, "PostgreSQL is unavailable") from exc
-
-    return IngestResponse(
-        collection_id=str(resolved_collection_id),
-        document_id=str(document_id),
-        queue_id=str(queue_id),
-        status="complete",
-    )
 
 
 @router.post("/ingest", response_model=IngestResponse)

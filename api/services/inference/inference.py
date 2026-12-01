@@ -11,12 +11,18 @@ from api.config import get_settings
 logger = logging.getLogger(__name__)
 
 CITATION_PATTERN = re.compile(r"\[\d+\]")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 _ABSTENTION_MARKERS = (
     "could not find sufficient",
     "no matching knowledge",
     "insufficient",
 )
+
+
+def strip_thinking_blocks(text: str) -> str:
+    """Remove <think>...</think> reasoning traces from model outputs."""
+    return _THINK_BLOCK_RE.sub("", text or "").strip()
 
 
 @dataclass(frozen=True)
@@ -107,21 +113,31 @@ def _get_llm_targets(settings: Any) -> list[_LLMTarget]:
 
 
 async def _complete_once(
-    client: Any, model: str, temperature: float, query: str, source_text: str, nudge: str = ""
+    client: Any,
+    model: str,
+    temperature: float,
+    query: str,
+    source_text: str,
+    nudge: str = "",
+    max_tokens: int | None = None,
 ) -> str | None:
     user_content = f"Question: {query}\n\nKnowledge:\n{source_text}"
     if nudge:
         user_content += f"\n\n{nudge}"
-    response = await client.chat.completions.create(
-        model=model,
-        temperature=temperature,
-        messages=[
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "messages": [
             {"role": "system", "content": _citation_system_prompt()},
             {"role": "user", "content": user_content},
         ],
-    )
+    }
+    if max_tokens and max_tokens > 0:
+        kwargs["max_tokens"] = max_tokens
+    response = await client.chat.completions.create(**kwargs)
     answer = response.choices[0].message.content if response.choices else None
-    return answer.strip() if answer else None
+    cleaned = strip_thinking_blocks(answer) if answer else ""
+    return cleaned or None
 
 
 async def generate_response(
@@ -134,11 +150,14 @@ async def generate_response(
     targets = _get_llm_targets(settings)
     if not targets:
         return _fallback_response(contexts)
+    max_tokens = getattr(settings, "llm_max_tokens", None)
 
     for target in targets:
         try:
             source_text = _format_sources(contexts, target.max_chunks)
-            answer = await _complete_once(target.client, target.model, temperature, query, source_text)
+            answer = await _complete_once(
+                target.client, target.model, temperature, query, source_text, max_tokens=max_tokens
+            )
             if not answer:
                 continue
             if (
@@ -153,6 +172,7 @@ async def generate_response(
                     query,
                     source_text,
                     nudge="Your previous answer contained no citations like [1]. Answer again, citing every factual claim with its source number.",
+                    max_tokens=max_tokens,
                 )
                 if retried and (has_citation_markers(retried) or looks_like_abstention(retried)):
                     return retried

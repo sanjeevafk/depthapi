@@ -15,6 +15,7 @@ services:
       - ./db/migrations/005_rank_by_attribute.sql:/docker-entrypoint-initdb.d/005_rank_by_attribute.sql:ro
       - ./db/migrations/006_halfvec_hnsw.sql:/docker-entrypoint-initdb.d/006_halfvec_hnsw.sql:ro
       - ./db/migrations/007_weighted_rrf.sql:/docker-entrypoint-initdb.d/007_weighted_rrf.sql:ro
+      - ./db/migrations/008_hybrid_search_fixes.sql:/docker-entrypoint-initdb.d/008_hybrid_search_fixes.sql:ro
       - ./db/seed/001_dev_api_key.sql:/docker-entrypoint-initdb.d/099_dev_api_key.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U depthapi"]
