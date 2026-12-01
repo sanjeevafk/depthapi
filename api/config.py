@@ -34,11 +34,11 @@ class Settings(BaseSettings):
     embedding_strict: bool = False
 
     # Reranker
-    reranker_model: str = "BAAI/bge-reranker-base"
+    reranker_model: str = "cross-encoder/ettin-reranker-150m-v1"
     reranker_fp16: bool = True
     reranker_max_length: int = 384
     rerank_top_k: int = 10
-    rerank_blend_alpha: float = 0.5
+    rerank_blend_alpha: float = 0.0
 
     # Retrieval strategy: dense-first with hybrid fallback
     dense_hit_min_results: int = 5
