@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     reranker_fp16: bool = True
     reranker_max_length: int = 384
     rerank_top_k: int = 25
-    rerank_blend_alpha: float = 0.0
+    rerank_blend_alpha: float = 0.2
 
     # Retrieval strategy: dense-first with hybrid fallback
     dense_hit_min_results: int = 5
