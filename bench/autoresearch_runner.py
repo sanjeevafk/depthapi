@@ -79,7 +79,7 @@ def _run_eval(
                 rerank_blend_alpha=rerank_blend_alpha,
                 rrf_k=rrf_k,
                 graph_df_div=graph_df_div,
-                measure_e2e_latency=measure_latency,
+                measure_e2e_latency=(measure_latency and (split == "val" or ds == "hotpotqa")),
                 strategies_filter={"depthapi_d3"},
             )
             all_res[m_key][ds] = res
