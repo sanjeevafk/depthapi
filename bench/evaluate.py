@@ -40,6 +40,29 @@ from bench.prepare import BEIR_SMALL, CACHE_ROOT, _cache_key
 from scripts.benchmark_beir import bm25_tokenize, build_lexical_index
 
 ALL_DATASETS = (*BEIR_SMALL, "hotpotqa")
+_DATASET_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _load_cached_dataset_assets(dataset_name: str, graph_df_div: int) -> dict[str, Any]:
+    if dataset_name in _DATASET_CACHE:
+        return _DATASET_CACHE[dataset_name]
+    splits_dir = CACHE_ROOT / "splits"
+    data = json.loads((splits_dir / f"{dataset_name}_track_a.json").read_text(encoding="utf-8"))
+    corpus: dict[str, str] = data["corpus"]
+    bm25, bm25_doc_ids = build_lexical_index(corpus)
+    g_data = json.loads((CACHE_ROOT / "graphs" / f"{dataset_name}_graph.json").read_text(encoding="utf-8"))
+    doc_concepts = {k: set(v) for k, v in g_data["doc_concepts"].items()}
+    concept_docs = {k: set(v) for k, v in g_data["concept_docs"].items()}
+    concept_edges = {k: set(v) for k, v in g_data["concept_edges"].items()}
+    _DATASET_CACHE[dataset_name] = {
+        "data": data,
+        "bm25": bm25,
+        "bm25_doc_ids": bm25_doc_ids,
+        "doc_concepts": doc_concepts,
+        "concept_docs": concept_docs,
+        "concept_edges": concept_edges,
+    }
+    return _DATASET_CACHE[dataset_name]
 
 
 def compute_metrics(
@@ -130,9 +153,8 @@ def evaluate_dataset(
     measure_e2e_latency: bool = False,
     strategies_filter: set[str] | None = None,
 ) -> dict[str, Any]:
-    splits_dir = CACHE_ROOT / "splits"
-    data_path = splits_dir / f"{dataset_name}_track_a.json"
-    data = json.loads(data_path.read_text(encoding="utf-8"))
+    assets = _load_cached_dataset_assets(dataset_name, graph_df_div)
+    data = assets["data"]
 
     corpus: dict[str, str] = data["corpus"]
     queries: dict[str, str] = data["queries"]
@@ -153,15 +175,11 @@ def evaluate_dataset(
     doc_embs = _truncate_and_norm(npz["doc_embeddings"], dim)
     q_embs = _truncate_and_norm(npz["query_embeddings"], dim)
 
-    # BM25 index
-    bm25, bm25_doc_ids = build_lexical_index(corpus)
-
-    # Graph index
-    graph_path = CACHE_ROOT / "graphs" / f"{dataset_name}_graph.json"
-    g_data = json.loads(graph_path.read_text(encoding="utf-8"))
-    doc_concepts: dict[str, set[str]] = {k: set(v) for k, v in g_data["doc_concepts"].items()}
-    concept_docs: dict[str, set[str]] = {k: set(v) for k, v in g_data["concept_docs"].items()}
-    concept_edges: dict[str, set[str]] = {k: set(v) for k, v in g_data["concept_edges"].items()}
+    bm25 = assets["bm25"]
+    bm25_doc_ids = assets["bm25_doc_ids"]
+    doc_concepts = assets["doc_concepts"]
+    concept_docs = assets["concept_docs"]
+    concept_edges = assets["concept_edges"]
     max_concept_df = max(50, len(corpus) // max(1, graph_df_div))
 
     reranker = get_reranker_service(
