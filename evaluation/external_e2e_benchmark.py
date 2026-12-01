@@ -227,13 +227,17 @@ async def bulk_load_db(
 
     # 4. Rebuild vector indexes & ANALYZE
     async with pool.acquire() as conn:
-        await conn.execute("SET maintenance_work_mem = '2GB';")
+        await conn.execute("SET maintenance_work_mem = '512MB';")
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS knowledge_chunks_embedding_hnsw ON knowledge_chunks USING hnsw (embedding vector_cosine_ops);"
         )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS knowledge_chunks_embedding_half_hnsw ON knowledge_chunks USING hnsw (embedding_half halfvec_cosine_ops) WITH (m = 16, ef_construction = 128);"
+        has_half = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='knowledge_chunks' AND column_name='embedding_half')"
         )
+        if has_half:
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS knowledge_chunks_embedding_half_hnsw ON knowledge_chunks USING hnsw (embedding_half halfvec_cosine_ops) WITH (m = 16, ef_construction = 128);"
+            )
         await conn.execute("ANALYZE knowledge_chunks;")
         await conn.execute("ANALYZE knowledge_concepts;")
         await conn.execute("ANALYZE knowledge_edges;")

@@ -462,10 +462,15 @@ async def _retrieve(
         max_score = max(c.get("rerank_score", -999.0) for c in contexts)
         if crag_cutoff is not None and max_score < crag_cutoff:
             confidence = "insufficient"
-        elif max_score < -2.0:
-            confidence = "low"
         elif max_score < 0.0:
-            confidence = "medium"
+            # Raw-logit reranker scale (e.g. legacy CrossEncoder or unit-test stubs)
+            confidence = "low" if max_score < -2.0 else "medium"
+        elif max_score <= 1.0:
+            # Probability/sigmoid reranker scale (sentence-transformers >= 5/6)
+            if max_score < 0.15:
+                confidence = "low"
+            elif max_score < 0.5:
+                confidence = "medium"
     elif any("score" in c for c in contexts):
         confidence = _confidence_from_scores(contexts)
         if crag_cutoff is not None and any(c.get("match_source") == "dense" for c in contexts):

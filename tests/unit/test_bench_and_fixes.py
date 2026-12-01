@@ -43,3 +43,26 @@ def test_paired_bootstrap_prob_detects_clear_improvement():
     base = [0.2, 0.3, 0.4, 0.5, 0.2, 0.3, 0.4, 0.5]
     cand = [0.4, 0.5, 0.6, 0.7, 0.4, 0.5, 0.6, 0.7]
     assert paired_bootstrap_prob(base, cand, n_boot=500, seed=1) > 0.99
+
+
+@pytest.mark.asyncio
+async def test_confidence_handles_sigmoid_rerank_scores(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+    from api.routers.query import QueryRequest, query
+    from api.services.security.api_key_auth import ApiKeyRecord
+
+    req = QueryRequest(query="unrelated?", rerank=True)
+    fake_key = ApiKeyRecord(id="00000000-0000-0000-0000-000000000001", plan="pro", is_pro=True)
+    mock_rpc = AsyncMock(return_value=[{"document_id": "d1", "content": "Unrelated chunk"}])
+    mock_embed = AsyncMock(return_value=["[" + ",".join(["0"] * 768) + "]"])
+    mock_reranker = AsyncMock()
+    mock_reranker.rerank = AsyncMock(return_value=[{"document_id": "d1", "content": "Unrelated chunk", "rerank_score": 0.02}])
+    mock_gen = AsyncMock(return_value="Uncertain.")
+
+    with patch("api.routers.query.execute_rpc", mock_rpc), patch(
+        "api.routers.query.embed_texts", mock_embed
+    ), patch("api.routers.query.get_reranker_service", return_value=mock_reranker), patch(
+        "api.routers.query.generate_response", mock_gen
+    ):
+        res = await query(req, request=AsyncMock(), _api_key=fake_key)
+    assert res.metadata["confidence"] == "low"
