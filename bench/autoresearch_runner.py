@@ -11,6 +11,7 @@ Logs every trial to untracked `results.tsv`, validates kept improvements against
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import itertools
 import json
@@ -25,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from api.config import Settings, get_settings
+from api.services.rag.embeddings import get_local_transformer
 from api.services.rag.reranker import get_reranker_service
 from bench.evaluate import (
     ALL_DATASETS,
@@ -53,6 +55,17 @@ def _append_tsv(commit: str, j_val: float, p95_ms: float, status: str, descripti
         f.write(f"{commit}\t{j_val:.6f}\t{p95_ms:.2f}\t{status}\t{clean_desc}\n")
 
 
+def _free_cuda() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _run_eval(
     split: str,
     settings: Settings,
@@ -63,10 +76,13 @@ def _run_eval(
     measure_latency: bool = True,
 ) -> tuple[float, dict[str, float], float, list[float]]:
     get_reranker_service.cache_clear()
+    _free_cuda()
     all_res: dict[str, dict[str, Any]] = {}
     pooled_scores: list[float] = []
 
     for m_name, dim in MODELS_768:
+        get_local_transformer.cache_clear()
+        _free_cuda()
         m_key = f"{m_name}_{dim}d"
         all_res[m_key] = {}
         for ds in ALL_DATASETS:
@@ -85,6 +101,8 @@ def _run_eval(
             all_res[m_key][ds] = res
             per_q = res["per_query_ndcg"]["depthapi_d3"]
             pooled_scores.extend(per_q[qid] for qid in sorted(per_q.keys()))
+        get_local_transformer.cache_clear()
+        _free_cuda()
 
     j_val, per_ds, p95_ms = compute_objective(all_res, strategy="depthapi_d3")
     return j_val, per_ds, p95_ms, pooled_scores
@@ -284,12 +302,17 @@ def main() -> None:
     # Final held-out validation across ALL strategies and models (incl. 256d and native)
     final_settings = Settings(**incumbent_params)
     final_val = {}
+    prev_m = None
     for m_name, dim in [
         ("google/embeddinggemma-2", 256),
         ("google/embeddinggemma-2", 768),
         ("perplexity-ai/pplx-embed-v2-context-0.6b", None),
         ("perplexity-ai/pplx-embed-v2-context-0.6b", 768),
     ]:
+        if prev_m != m_name:
+            get_local_transformer.cache_clear()
+            _free_cuda()
+            prev_m = m_name
         m_key = f"{m_name}_{dim or 'native'}d"
         final_val[m_key] = {}
         for ds in ALL_DATASETS:

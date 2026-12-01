@@ -485,12 +485,26 @@ def main() -> None:
     model_specs = [m.strip() for m in args.models.split(",") if m.strip()]
 
     all_results: dict[str, dict[str, Any]] = {}
+    prev_model = None
     for spec in model_specs:
         if ":" in spec:
             m_name, d_str = spec.rsplit(":", 1)
             dim = None if d_str.lower() == "native" else int(d_str)
         else:
             m_name, dim = spec, 768
+        if prev_model is not None and prev_model != m_name:
+            get_local_transformer.cache_clear()
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        prev_model = m_name
         m_key = f"{m_name}_{dim or 'native'}d"
         all_results[m_key] = {}
         for ds in ds_list:
