@@ -66,6 +66,9 @@ def _free_cuda() -> None:
         pass
 
 
+_LAST_RERANKER_KEY: tuple[str, int] | None = None
+
+
 def _run_eval(
     split: str,
     settings: Settings,
@@ -74,18 +77,26 @@ def _run_eval(
     rrf_k: float = 60.0,
     graph_df_div: int = 20,
     measure_latency: bool = True,
+    hotpot_only_latency: bool = True,
 ) -> tuple[float, dict[str, float], float, list[float]]:
-    get_reranker_service.cache_clear()
-    _free_cuda()
+    global _LAST_RERANKER_KEY
+    rr_key = (settings.reranker_model, settings.reranker_max_length)
+    if _LAST_RERANKER_KEY != rr_key:
+        get_reranker_service.cache_clear()
+        _free_cuda()
+        _LAST_RERANKER_KEY = rr_key
     all_res: dict[str, dict[str, Any]] = {}
     pooled_scores: list[float] = []
 
     for m_name, dim in MODELS_768:
-        get_local_transformer.cache_clear()
-        _free_cuda()
+        use_live = measure_latency and ((split == "val" and not hotpot_only_latency) or ds_live_needed(split))
+        if use_live:
+            get_local_transformer.cache_clear()
+            _free_cuda()
         m_key = f"{m_name}_{dim}d"
         all_res[m_key] = {}
         for ds in ALL_DATASETS:
+            ds_live = measure_latency and (ds == "hotpotqa" or (split == "val" and not hotpot_only_latency))
             res = evaluate_dataset(
                 ds,
                 m_name,
@@ -95,17 +106,22 @@ def _run_eval(
                 rerank_blend_alpha=rerank_blend_alpha,
                 rrf_k=rrf_k,
                 graph_df_div=graph_df_div,
-                measure_e2e_latency=(measure_latency and (split == "val" or ds == "hotpotqa")),
+                measure_e2e_latency=ds_live,
                 strategies_filter={"depthapi_d3"},
             )
             all_res[m_key][ds] = res
             per_q = res["per_query_ndcg"]["depthapi_d3"]
             pooled_scores.extend(per_q[qid] for qid in sorted(per_q.keys()))
-        get_local_transformer.cache_clear()
-        _free_cuda()
+        if use_live:
+            get_local_transformer.cache_clear()
+            _free_cuda()
 
     j_val, per_ds, p95_ms = compute_objective(all_res, strategy="depthapi_d3")
     return j_val, per_ds, p95_ms, pooled_scores
+
+
+def ds_live_needed(split: str) -> bool:
+    return True
 
 
 def _run_pytest() -> bool:
@@ -182,75 +198,79 @@ def main() -> None:
         "reranker_model": base_settings.reranker_model,
         "reranker_max_length": base_settings.reranker_max_length,
         "graph_weight": base_settings.graph_weight,
+        "rerank_blend_alpha": base_settings.rerank_blend_alpha,
     }
 
-    val_j, val_ds, val_p95, _ = _run_eval("val", base_settings, measure_latency=True)
+    val_j, val_ds, val_p95, _ = _run_eval("val", base_settings, measure_latency=True, hotpot_only_latency=True)
     last_val_j = val_j
     last_val_sha = base_sha
-    print(f"[Baseline] dev J={base_j:.6f} p95={base_p95:.1f}ms | val J={val_j:.6f} p95={val_p95:.1f}ms")
+    print(f"[Baseline] dev J={base_j:.6f} p95={base_p95:.1f}ms | val J={val_j:.6f} p95={val_p95:.1f}ms", flush=True)
 
-    # Build candidate schedule (A1 coordinate + structured grid, then A2 rerank blend)
-    candidates: list[tuple[str, dict[str, Any], float]] = []
+    # Build prioritized candidate schedule covering blending, reranker models, gating, RRF, and graph
+    candidates: list[tuple[str, dict[str, Any]]] = []
 
-    # Coordinate sweep around dense gate
-    for d_sim, d_res in itertools.product([0.35, 0.45, 0.50, 0.60, 0.70, 0.80], [3, 5, 8]):
-        candidates.append(
-            (
-                f"dense_gate sim={d_sim} res={d_res}",
-                {"dense_hit_min_similarity": d_sim, "dense_hit_min_results": d_res},
-                0.0,
-            )
-        )
-    # Rerank skip & top_k & max_length
-    for r_skip, r_k, r_len in itertools.product([0.65, 0.75, 0.80, 0.90, 1.0], [10, 15, 25], [256, 384]):
-        candidates.append(
-            (
-                f"rerank skip={r_skip} topk={r_k} len={r_len}",
-                {"rerank_skip_similarity": r_skip, "rerank_top_k": r_k, "reranker_max_length": r_len},
-                0.0,
-            )
-        )
-    # RRF weights
-    for dw, lw in [(1.0, 1.0), (1.5, 0.5), (2.0, 0.5), (1.2, 0.8), (1.8, 0.4)]:
-        candidates.append((f"rrf dense={dw} lex={lw}", {"rrf_dense_weight": dw, "rrf_lexical_weight": lw}, 0.0))
+    # 1. Rerank rank blending (highest leverage when reranker hurts ArguAna/SciFact)
+    for alpha in [0.2, 0.35, 0.5, 0.65]:
+        candidates.append((f"rerank_blend={alpha}", {"rerank_blend_alpha": alpha}))
 
-    # Reranker models
+    # 2. Rerank gating & top_k & max_length
+    for r_skip in [0.60, 0.70, 0.75, 0.85, 0.92]:
+        candidates.append((f"rerank_skip={r_skip}", {"rerank_skip_similarity": r_skip}))
+    for r_k in [10, 15, 20]:
+        candidates.append((f"rerank_top_k={r_k}", {"rerank_top_k": r_k}))
+    candidates.append(("reranker_max_length=256", {"reranker_max_length": 256}))
+
+    # 3. Dense-first gate calibration
+    for d_sim in [0.35, 0.45, 0.55, 0.65, 0.75]:
+        candidates.append((f"dense_sim={d_sim}", {"dense_hit_min_similarity": d_sim}))
+    for d_res in [3, 8]:
+        candidates.append((f"dense_res={d_res}", {"dense_hit_min_results": d_res}))
+
+    # 4. RRF weights & graph weight
+    for dw, lw in [(1.0, 1.0), (1.2, 0.8), (1.8, 0.4), (2.0, 0.5)]:
+        candidates.append((f"rrf dense={dw} lex={lw}", {"rrf_dense_weight": dw, "rrf_lexical_weight": lw}))
+    for gw in [0.0, 0.15, 0.40]:
+        candidates.append((f"graph_weight={gw}", {"graph_weight": gw}))
+
+    # 5. Reranker model sweep (tested near end so model swap happens only twice)
     for r_model in [
-        "BAAI/bge-reranker-base",
         "cross-encoder/ettin-reranker-150m-v1",
         "cross-encoder/ettin-reranker-400m-v1",
     ]:
-        candidates.append((f"reranker={r_model}", {"reranker_model": r_model}, 0.0))
+        candidates.append((f"reranker={r_model}", {"reranker_model": r_model, "rerank_blend_alpha": 0.0}))
+        candidates.append((f"reranker={r_model} blend=0.35", {"reranker_model": r_model, "rerank_blend_alpha": 0.35}))
 
-    # Rerank rank blending (A2)
-    for alpha in [0.2, 0.35, 0.5]:
-        candidates.append((f"rerank_blend alpha={alpha}", {}, alpha))
-
-    best_blend_alpha = 0.0
     keeps_since_val = 0
 
-    for idx, (desc, patch_dict, blend_alpha) in enumerate(candidates[: args.max_trials], 1):
+    for idx, (desc, patch_dict) in enumerate(candidates[: args.max_trials], 1):
         # Verify frozen harness integrity
         for p_str, expected_h in frozen_hashes.items():
             if _sha256_file(REPO_ROOT / p_str) != expected_h:
                 raise RuntimeError(f"Frozen file modified: {p_str}")
 
         trial_params = {**incumbent_params, **patch_dict}
-        trial_blend = blend_alpha if blend_alpha > 0 else best_blend_alpha
+        trial_blend = float(trial_params["rerank_blend_alpha"])
         trial_settings = Settings(**trial_params)
 
         try:
+            # Fast cached-query evaluation during search; verify live query embed latency on candidate keeps
             cand_j, cand_ds, cand_p95, cand_pooled = _run_eval(
-                "dev", trial_settings, rerank_blend_alpha=trial_blend, measure_latency=True
+                "dev", trial_settings, rerank_blend_alpha=trial_blend, measure_latency=False
             )
         except Exception as exc:
             _append_tsv(_git_short_sha(), 0.0, 0.0, "crash", f"{desc} ({type(exc).__name__}: {exc})")
-            print(f"[{idx}] CRASH {desc}: {exc}")
+            print(f"[{idx}] CRASH {desc}: {exc}", flush=True)
             continue
 
         delta_j = cand_j - incumbent_j
         boot_p = paired_bootstrap_prob(incumbent_pooled, cand_pooled)
         max_drop = max((incumbent_ds.get(d, 0.0) - cand_ds.get(d, 0.0)) for d in ALL_DATASETS)
+
+        # If quality gates pass, confirm live end-to-end latency <= p95_cap_ms
+        if delta_j >= args.min_delta_j and boot_p >= 0.90 and max_drop <= 0.01:
+            _, _, cand_p95, _ = _run_eval(
+                "dev", trial_settings, rerank_blend_alpha=trial_blend, measure_latency=True
+            )
 
         should_keep = (
             delta_j >= args.min_delta_j
@@ -264,23 +284,24 @@ def main() -> None:
             if not _run_pytest():
                 _git_reset_last()
                 _append_tsv(_git_short_sha(), cand_j, cand_p95, "discard", f"{desc} (pytest failed)")
-                print(f"[{idx}] DISCARD (pytest fail) {desc}")
+                print(f"[{idx}] DISCARD (pytest fail) {desc}", flush=True)
                 continue
             commit_sha = _git_commit(f"autoresearch: keep {desc} (J={cand_j:.4f}, p95={cand_p95:.1f}ms)")
             incumbent_j = cand_j
             incumbent_ds = cand_ds
             incumbent_pooled = cand_pooled
             incumbent_params = trial_params
-            best_blend_alpha = trial_blend
             keeps_since_val += 1
             _append_tsv(commit_sha, cand_j, cand_p95, "keep", f"{desc} (dJ=+{delta_j:.4f}, p={boot_p:.2f})")
-            print(f"[{idx}] KEEP {commit_sha} {desc}: J={cand_j:.6f} (+{delta_j:.4f}), p95={cand_p95:.1f}ms")
+            print(f"[{idx}] KEEP {commit_sha} {desc}: J={cand_j:.6f} (+{delta_j:.4f}), p95={cand_p95:.1f}ms", flush=True)
 
             if keeps_since_val >= 10:
-                vj, _, vp95, _ = _run_eval("val", trial_settings, rerank_blend_alpha=trial_blend, measure_latency=True)
-                print(f"[Val Check] val J={vj:.6f} (last={last_val_j:.6f}) p95={vp95:.1f}ms")
+                vj, _, vp95, _ = _run_eval(
+                    "val", trial_settings, rerank_blend_alpha=trial_blend, measure_latency=True, hotpot_only_latency=True
+                )
+                print(f"[Val Check] val J={vj:.6f} (last={last_val_j:.6f}) p95={vp95:.1f}ms", flush=True)
                 if vj < last_val_j:
-                    print(f"Validation regressed; rolling back to {last_val_sha}")
+                    print(f"Validation regressed; rolling back to {last_val_sha}", flush=True)
                     subprocess.run(["git", "reset", "--hard", last_val_sha], cwd=REPO_ROOT, check=True)
                     break
                 last_val_j = vj
@@ -297,7 +318,7 @@ def main() -> None:
             if cand_p95 > args.p95_cap_ms:
                 reason.append(f"p95={cand_p95:.1f}ms")
             _append_tsv(_git_short_sha(), cand_j, cand_p95, "discard", f"{desc} ({', '.join(reason)})")
-            print(f"[{idx}] DISCARD {desc}: J={cand_j:.6f} ({', '.join(reason)})")
+            print(f"[{idx}] DISCARD {desc}: J={cand_j:.6f} ({', '.join(reason)})", flush=True)
 
     # Final held-out validation across ALL strategies and models (incl. 256d and native)
     final_settings = Settings(**incumbent_params)
@@ -322,14 +343,14 @@ def main() -> None:
                 dim,
                 "val",
                 settings=final_settings,
-                rerank_blend_alpha=best_blend_alpha,
+                rerank_blend_alpha=float(incumbent_params["rerank_blend_alpha"]),
                 measure_e2e_latency=True,
             )["summary"]
 
     out_summary = {
         "incumbent_commit": _git_short_sha(),
         "incumbent_params": incumbent_params,
-        "rerank_blend_alpha": best_blend_alpha,
+        "rerank_blend_alpha": float(incumbent_params["rerank_blend_alpha"]),
         "val_summary": final_val,
     }
     (CHECKPOINT_DIR / "track_a_final_val.json").write_text(json.dumps(out_summary, indent=2), encoding="utf-8")
