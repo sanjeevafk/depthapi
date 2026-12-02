@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: int = 60
     llm_max_tokens: int = 512
+    prompt_max_context_chunks: int = 5
 
     # Local LLM fallback (Ollama, vLLM, llama.cpp)
     local_llm_base_url: str = ""

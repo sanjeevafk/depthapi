@@ -99,6 +99,21 @@ def _build_citations(ordered_contexts: list[dict[str, Any]]) -> list[dict[str, A
     ]
 
 
+def _select_prompt_contexts(contexts: list[dict[str, Any]], settings: Any) -> list[dict[str, Any]]:
+    """Cap prompt contexts before U-shaped reordering so tail hits do not dilute generation."""
+    selected = contexts
+    prompt_cap = getattr(settings, "prompt_max_context_chunks", 5)
+    if prompt_cap and prompt_cap > 0:
+        selected = selected[:prompt_cap]
+    secret = getattr(settings, "openai_api_key", None)
+    has_primary_openai = bool(secret.get_secret_value() if hasattr(secret, "get_secret_value") else secret)
+    if not has_primary_openai and getattr(settings, "local_llm_base_url", ""):
+        local_cap = getattr(settings, "local_llm_max_context_chunks", 0)
+        if local_cap and local_cap > 0:
+            selected = selected[:local_cap]
+    return selected
+
+
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=8000)
     collection_id: str | None = None
@@ -478,14 +493,9 @@ async def _retrieve(
             if top_dense < crag_cutoff:
                 confidence = "insufficient"
 
-    # Cap context count *before* U-shaped reordering when local-only throttling applies,
-    # so rank-1 evidence is preserved instead of sliced off after reordering.
-    contexts_for_prompt = contexts
-    has_primary_openai = bool(settings.openai_api_key.get_secret_value())
-    if not has_primary_openai and settings.local_llm_base_url:
-        cap = getattr(settings, "local_llm_max_context_chunks", 0)
-        if cap and cap > 0:
-            contexts_for_prompt = contexts[:cap]
+    # Cap context count *before* U-shaped reordering so rank-1..N evidence is
+    # preserved and tail hits cannot dilute generation, while keeping res.contexts full.
+    contexts_for_prompt = _select_prompt_contexts(contexts, settings)
 
     # Apply Lost-in-the-Middle U-shaped ordering before prompt synthesis
     ordered_contexts = reorder_lost_in_the_middle(contexts_for_prompt)
