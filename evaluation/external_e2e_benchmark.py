@@ -383,11 +383,12 @@ async def generate_and_judge(
     llm_base_url: str,
     llm_model: str,
     checkpoint_path: Path,
+    concurrency: int = 8,
 ) -> dict[str, list[dict[str, Any]]]:
     """Phase 3 & 4: Generate answers + run Qwen3.5-4B judge against gold answers."""
     from openai import AsyncOpenAI
 
-    client = AsyncOpenAI(base_url=llm_base_url, api_key="local", timeout=120.0)
+    client = AsyncOpenAI(base_url=llm_base_url, api_key="local", timeout=180.0)
     q_by_id = {q["id"]: q for q in queries}
 
     # Build arm map including closed-book
@@ -415,7 +416,7 @@ async def generate_and_judge(
             r = json.loads(line)
             existing[(r["arm"], r["id"])] = r
 
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(max(1, concurrency))
     final_arms: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     write_lock = asyncio.Lock()
 
@@ -483,7 +484,14 @@ async def generate_and_judge(
             try:
                 judge_correct = int(json.loads(jtxt).get("correct", 0))
             except Exception:
-                judge_correct = 1 if f1 >= 0.5 else 0
+                m_json = re.search(r"\{[^{}]*\}", jtxt, flags=re.DOTALL)
+                if m_json:
+                    try:
+                        judge_correct = int(json.loads(m_json.group(0)).get("correct", 0))
+                    except Exception:
+                        judge_correct = 1 if f1 >= 0.5 else 0
+                else:
+                    judge_correct = 1 if f1 >= 0.5 else 0
 
         # Citation grounding check
         cited_nums = [int(m) for m in re.findall(r"\[(\d+)\]", raw_ans)]
@@ -533,8 +541,9 @@ async def generate_and_judge(
         return out_row
 
     for arm, arm_rows in arms.items():
-        print(f"[Track B Gen+Judge] Running arm={arm} ({len(arm_rows)} queries)...")
-        results = await asyncio.gather(*(_run_one(arm, r) for r in arm_rows))
+        filtered_rows = [r for r in arm_rows if r["id"] in q_by_id]
+        print(f"[Track B Gen+Judge] Running arm={arm} ({len(filtered_rows)} queries)...")
+        results = await asyncio.gather(*(_run_one(arm, r) for r in filtered_rows))
         final_arms[arm] = list(results)
 
     return final_arms
@@ -590,6 +599,7 @@ def main() -> None:
     parser.add_argument("--db-base-url", default="postgresql://depthapi:depthapi@127.0.0.1:5432")
     parser.add_argument("--llm-base-url", default="http://127.0.0.1:8001/v1")
     parser.add_argument("--llm-model", default="Qwen/Qwen3.5-4B")
+    parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--limit-queries", type=int, default=0)
     parser.add_argument("--retrieval-only", action="store_true")
     args = parser.parse_args()
@@ -621,6 +631,7 @@ def main() -> None:
             llm_base_url=args.llm_base_url,
             llm_model=args.llm_model,
             checkpoint_path=ckpt,
+            concurrency=args.concurrency,
         )
     )
     summarize_and_save(final_arms)
