@@ -436,7 +436,6 @@ async def _retrieve(
     if should_rerank and contexts:
         try:
             top_n = 7 if req.depth == 5 else 5
-            prior_rank = {id(c): i for i, c in enumerate(contexts)}
             reranked = await get_reranker_service().rerank(clean_query, contexts, top_n=len(contexts))
             blend_alpha = getattr(get_settings(), "rerank_blend_alpha", 0.0)
             if blend_alpha > 0.0 and len(reranked) > 1:

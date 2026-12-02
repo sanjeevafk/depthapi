@@ -48,6 +48,7 @@ def test_paired_bootstrap_prob_detects_clear_improvement():
 @pytest.mark.asyncio
 async def test_confidence_handles_sigmoid_rerank_scores(monkeypatch):
     from unittest.mock import AsyncMock, patch
+
     from api.routers.query import QueryRequest, query
     from api.services.security.api_key_auth import ApiKeyRecord
 
@@ -71,6 +72,7 @@ async def test_confidence_handles_sigmoid_rerank_scores(monkeypatch):
 @pytest.mark.asyncio
 async def test_prompt_max_context_chunks_caps_d5_and_dense_without_shrinking_contexts(monkeypatch):
     from unittest.mock import AsyncMock, patch
+
     from api.config import get_settings
     from api.routers.query import QueryRequest, query
     from api.services.security.api_key_auth import ApiKeyRecord
@@ -122,6 +124,7 @@ async def test_prompt_max_context_chunks_caps_d5_and_dense_without_shrinking_con
 
 def test_select_prompt_contexts_respects_local_fallback_cap():
     from types import SimpleNamespace
+
     from api.routers.query import _select_prompt_contexts
 
     ctxs = [{"document_id": f"d{i}"} for i in range(8)]
