@@ -69,7 +69,7 @@ def _load_model(model_id: str, load_in_4bit: bool) -> tuple[Any, Any]:
 
 def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> list[dict[str, Any]]:
     prompts = [j.prompt for j in jobs]
-    max_new = max(1, min(192, max(j.max_tokens for j in jobs)))
+    max_new = max(1, min(128, max(j.max_tokens for j in jobs)))
     do_sample = any(j.temperature > 0.05 for j in jobs)
     temp = max(j.temperature for j in jobs) if do_sample else None
 
@@ -90,7 +90,7 @@ def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> 
     attn_cpu = inputs["attention_mask"].cpu()
     outputs_cpu = outputs.cpu()
     del inputs, outputs
-    if torch.cuda.is_available() and padded_len > 1024:
+    if torch.cuda.is_available() and padded_len > 512:
         torch.cuda.empty_cache()
 
     eos_id = tok.eos_token_id

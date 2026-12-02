@@ -448,7 +448,7 @@ async def generate_and_judge(
                 resp = await client.chat.completions.create(
                     model=llm_model,
                     temperature=0.0,
-                    max_tokens=384,
+                    max_tokens=128,
                     messages=[
                         {"role": "system", "content": sys_p},
                         {"role": "user", "content": usr_p},
@@ -475,7 +475,7 @@ async def generate_and_judge(
                 jresp = await client.chat.completions.create(
                     model=llm_model,
                     temperature=0.0,
-                    max_tokens=128,
+                    max_tokens=96,
                     response_format={"type": "json_object"},
                     messages=[{"role": "user", "content": judge_prompt}],
                     extra_body={"chat_template_kwargs": {"enable_thinking": False}},
@@ -542,9 +542,12 @@ async def generate_and_judge(
 
     for arm, arm_rows in arms.items():
         filtered_rows = [r for r in arm_rows if r["id"] in q_by_id]
-        print(f"[Track B Gen+Judge] Running arm={arm} ({len(filtered_rows)} queries)...")
-        results = await asyncio.gather(*(_run_one(arm, r) for r in filtered_rows))
-        final_arms[arm] = list(results)
+        print(f"[Track B Gen+Judge] Running arm={arm} ({len(filtered_rows)} queries)...", flush=True)
+        arm_results: list[dict[str, Any]] = []
+        for start in range(0, len(filtered_rows), 24):
+            chunk = filtered_rows[start : start + 24]
+            arm_results.extend(await asyncio.gather(*(_run_one(arm, r) for r in chunk)))
+        final_arms[arm] = arm_results
 
     return final_arms
 
