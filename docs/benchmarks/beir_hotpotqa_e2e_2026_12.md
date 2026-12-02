@@ -123,30 +123,31 @@ Evaluated across `200` HotpotQA validation multi-hop queries + `50` unanswerable
 
 ## 3b. Stronger Hosted Reader + `cap=5` Prompt Fix (`muse-ember-1.0`, `250q`)
 
-Re-evaluated against the cached `track_b_retrieval_cache.json` after landing `prompt_max_context_chunks = 5` (`25fa8ba` via `--apply-prompt-cap`), using Meta AI's `/v1/responses` endpoint with `muse-ember-1.0` (`reasoning.effort = "low"`, `1,364,363` generation prompt tokens, `750,924` completion tokens incl. reasoning).  
+Re-evaluated against the cached `track_b_retrieval_cache.json` after landing `prompt_max_context_chunks = 5` (`25fa8ba` via `--apply-prompt-cap`), using Meta AI's `/v1/responses` endpoint with `muse-ember-1.0` (`reasoning.effort = "low"`, `max_output_tokens = 4096`, `1,364,363` generation prompt tokens, `820,227` completion tokens incl. reasoning).
+
 *(Note: `2` out of `250` `closed_book` queries tripped the upstream `content_policy_violation` filter and were scored `0`; **`0`** RAG queries triggered content filtering.)*
 
 | Arm | Doc R@5 | Doc MRR@10 | EM | Token F1 | Judge Acc | Refusal (50q) | Cite Valid | Gold Cited | Avg Tokens |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `closed_book` | `0.0000` | `0.0000` | `0.3950` | `0.4905` | `0.5450` | `0.0000` | `0.0000` | `0.0000` | `636.3` |
-| `bm25_rag` | `0.8825` | `0.9706` | `0.5550` | `0.6810` | `0.7700` | `0.9400` | **`1.0000`** | `0.8050` | `1076.0` |
-| `vanilla_dense_gemma` | `0.9325` | `0.9912` | `0.6250` | `0.7650` | **`0.8550`** | `0.9200` | `0.9900` | `0.8800` | `1093.5` |
+| `closed_book` | `0.0000` | `0.0000` | `0.4300` | `0.5397` | `0.5950` | `0.0000` | `0.0000` | `0.0000` | `919.8` |
+| `bm25_rag` | `0.8825` | `0.9706` | `0.5550` | `0.6810` | `0.7700` | **`0.9400`** | **`1.0000`** | `0.8050` | `1076.0` |
+| `vanilla_dense_gemma` | `0.9325` | `0.9912` | `0.6250` | `0.7650` | **`0.8550`** | `0.9200` | **`1.0000`** | `0.8800` | `1088.8` |
 | `depthapi_d3_gemma` | `0.9400` | `0.9975` | `0.6100` | `0.7532` | `0.8400` | `0.9200` | **`1.0000`** | `0.8700` | `1107.5` |
 | `depthapi_d5_gemma` | **`0.9500`** | `0.9975` | **`0.6300`** | **`0.7661`** | **`0.8550`** | **`0.9400`** | **`1.0000`** | **`0.8850`** | `1106.3` |
 | `vanilla_dense_pplx` | `0.8725` | `0.9829` | `0.5650` | `0.6879` | `0.7650` | **`0.9400`** | **`1.0000`** | `0.8000` | `1144.8` |
-| `depthapi_d3_pplx` | `0.9075` | **`1.0000`** | `0.5850` | `0.7138` | `0.8050` | **`0.9400`** | `0.9950` | `0.8250` | `1149.5` |
+| `depthapi_d3_pplx` | `0.9075` | **`1.0000`** | `0.5900` | `0.7188` | `0.8100` | **`0.9400`** | **`1.0000`** | `0.8300` | `1147.8` |
 | `depthapi_d5_pplx` | `0.9075` | **`1.0000`** | `0.6100` | `0.7269` | `0.8000` | **`0.9400`** | **`1.0000`** | `0.8400` | `1147.4` |
 
 ### Takeaways from `Qwen3.5-4B` -> `muse-ember-1.0` + `cap=5`
 
-- **`depthapi_d5_gemma` leads on retrieval/EM/citations and ties on Judge Acc:** With `prompt_max_context_chunks = 5` eliminating tail distractor bloat (`1106.3` vs `1093.5` avg tokens on `vanilla_dense_gemma`), `depthapi_d5_gemma` led on **EM (`0.6300`)**, **Token F1 (`0.7661`)**, **Doc R@5 (`0.9500`, `+1.75 pp`, paired bootstrap `P(>0)=0.971`)**, **Gold Cited (`0.8850`)**, **Cite Valid (`1.0000`)**, and **Refusal (`0.9400`)**, while **tying `vanilla_dense_gemma` on Judge Acc (`0.8550`)** (`+0.5 pp` EM and `+0.1 pp` F1 over `vanilla_dense_gemma` are within 200q sampling variance).
-- **Clearer E2E lift on `pplx` (where dense baseline has more headroom):** Over `vanilla_dense_pplx` (`R@5 = 0.8725`), `depthapi_d5_pplx` gained **`+4.5 pp` EM** (`0.5650 -> 0.6100`, `P=0.973`), **`+3.9 pp` Token F1** (`P=0.965`), and **`+3.5 pp` Judge Acc** (`0.7650 -> 0.8000`; `depthapi_d3_pplx` `0.8050`).
+- **`depthapi_d5_gemma` leads on retrieval/EM/citations and ties on Judge Acc:** With `prompt_max_context_chunks = 5` eliminating tail distractor bloat (`1106.3` vs `1088.8` avg tokens on `vanilla_dense_gemma`), `depthapi_d5_gemma` led on **EM (`0.6300`)**, **Token F1 (`0.7661`)**, **Doc R@5 (`0.9500`, `+1.75 pp`, paired bootstrap `P(>0)=0.971`)**, **Gold Cited (`0.8850`)**, **Cite Valid (`1.0000`)**, and **Refusal (`0.9400`)**, while **tying `vanilla_dense_gemma` on Judge Acc (`0.8550`)** (`+0.5 pp` EM and `+0.1 pp` F1 over `vanilla_dense_gemma` are within 200q sampling variance).
+- **Clearer E2E lift on `pplx` (where dense baseline has more headroom):** Over `vanilla_dense_pplx` (`R@5 = 0.8725`), `depthapi_d5_pplx` gained **`+4.5 pp` EM** (`0.5650 -> 0.6100`, `P=0.973`), **`+3.9 pp` Token F1** (`P=0.965`), and **`+3.5 pp` Judge Acc** (`0.7650 -> 0.8000`; `depthapi_d3_pplx` `0.8100`).
 - **Context cap impact:** Generation prompt input tokens across all 8 arms shifted from `1,655,957` (`Qwen3.5-4B`, uncapped) to `1,364,363` (`muse-ember-1.0`, `cap=5`); because those runs use different tokenizers, the cleanest isolation of `cap=5` is comparing `d3`/`d5` Gemma (`-29.2%` / `-29.7%` prompt tokens) against `vanilla_dense_gemma` (`-5.5%` tokenizer/prompt baseline shift).
 
 ### Methodology & Run Caveats (`muse-ember-1.0`)
 
-- **`closed_book` 1,024-token reasoning truncation:** Because `/v1/responses` counts reasoning tokens inside `max_output_tokens = 1024`, **`53/250` `closed_book` calls** (`43/200` answerable, `10/50` unanswerable), `3/250` `vanilla_dense_gemma` calls, and `1/250` `depthapi_d3_pplx` call hit the `1024`-token cap before emitting a message block. On the `157` non-truncated `closed_book` answerable queries, `Judge Acc` was `0.6943` and `EM` was `0.5032` (vs. `0.5450` / `0.3950` overall). `evaluation/external_e2e_benchmark.py` now sets `max_output_tokens = 4096` for `/v1/responses`.
-- **Self-judging:** Both Track B runs used the evaluated generator model as the LLM judge (`judge_f1_agreement` was `0.925`–`0.950` on `muse-ember-1.0`, `0.825`–`0.935` on `Qwen3.5-4B`).
+- **Reasoning budget & `closed_book` loops:** After bumping `max_output_tokens` from `1024` to `4096` and re-running the `57` previously truncated queries, all **7 RAG arms completed `250/250` queries with `0` empty outputs** (max `1,019` completion tokens) and **`1.0000` Cite Valid**. Even at `4,096` output tokens, **`16/250` `closed_book` calls** (`11/200` answerable, `5/50` unanswerable) spent the full `4,096`-token budget in internal reasoning without emitting a final message (`0.6296` Judge Acc and `0.4550` EM on the `189` completed `closed_book` answerable queries vs. `0.5950` / `0.4300` overall).
+- **Self-judging:** Both Track B runs used the evaluated generator model as the LLM judge (`judge_f1_agreement` was `0.920`–`0.950` on `muse-ember-1.0`, `0.825`–`0.935` on `Qwen3.5-4B`).
 - **Which DepthAPI mechanisms fired in Track B:** Track B ran with `crag_insufficient_threshold = None` (so `confidence == "high"` for all `250/250` queries and refusal accuracy reflects prompt-level abstention rather than CRAG gating), and `detect_graph_hops` fired on `6/250` HotpotQA queries (`244/250` Gemma queries took the `dense_search_v5` + gated/forced rerank + `cap=5` U-ordering path).
 
 ---
