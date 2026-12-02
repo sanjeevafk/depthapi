@@ -197,10 +197,6 @@ def _local_hash_embedding(text: str, dim: int = DIMENSION) -> list[float]:
     return [round(value / norm, 8) for value in vector]
 
 
-def _vector_literal(vector: Sequence[float]) -> str:
-    return "[" + ",".join(str(value) for value in vector) + "]"
-
-
 @functools.lru_cache(maxsize=4)
 def _cached_embedding_client(client_cls: Any, base_url: str | None, api_key: str) -> Any:
     if base_url:
@@ -208,7 +204,7 @@ def _cached_embedding_client(client_cls: Any, base_url: str | None, api_key: str
     return client_cls(api_key=api_key)
 
 
-async def embed_texts(texts: Sequence[str], *, is_query: bool = False) -> list[str]:
+async def embed_texts(texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]:
     settings = get_settings()
     provider = settings.embedding_provider.lower()
     target_dim = settings.embedding_dimension
@@ -231,7 +227,7 @@ async def embed_texts(texts: Sequence[str], *, is_query: bool = False) -> list[s
             )
             if any(len(item.embedding) != target_dim for item in response.data):
                 raise ValueError("Embedding provider returned an unexpected vector dimension")
-            return [_vector_literal(item.embedding) for item in response.data]
+            return [list(item.embedding) for item in response.data]
         except Exception as exc:
             if strict:
                 raise RuntimeError(f"Strict embedding mode: API embedding failed: {exc}") from exc
@@ -257,7 +253,7 @@ async def embed_texts(texts: Sequence[str], *, is_query: bool = False) -> list[s
                 batch_size=batch_size,
                 dim=target_dim,
             )
-            return [_vector_literal(row.round(8).tolist()) for row in arr]
+            return [row.round(8).tolist() for row in arr]
         except Exception as exc:
             if strict:
                 raise RuntimeError(f"Strict embedding mode: local embedding failed: {exc}") from exc
@@ -266,4 +262,4 @@ async def embed_texts(texts: Sequence[str], *, is_query: bool = False) -> list[s
         raise RuntimeError(f"Strict embedding mode: could not load local model {local_model!r}")
 
     # 3. Deterministic hash fallback
-    return [_vector_literal(_local_hash_embedding(text, dim=target_dim)) for text in texts]
+    return [_local_hash_embedding(text, dim=target_dim) for text in texts]

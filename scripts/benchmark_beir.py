@@ -68,8 +68,7 @@ def _encode_texts(
     async def _run() -> None:
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
-            literals = await embed_texts(batch, is_query=is_query)
-            vectors.extend(json.loads(lit) for lit in literals)
+            vectors.extend(await embed_texts(batch, is_query=is_query))
 
     asyncio.run(_run())
     arr = np.array(vectors, dtype=np.float32)

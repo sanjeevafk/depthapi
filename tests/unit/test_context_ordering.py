@@ -1,7 +1,7 @@
 """Unit tests for Lost-in-the-Middle context ordering."""
 from __future__ import annotations
 
-from api.services.rag.context_processing import reorder_lost_in_the_middle
+from api.services.inference.inference import reorder_lost_in_the_middle
 
 
 def test_reorder_empty_and_small():

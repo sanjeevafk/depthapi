@@ -9,7 +9,9 @@ import pytest
 from starlette.requests import Request
 
 from api.routers import query as query_module
+from api.services.rag import retrieval as retrieval_mod
 from api.services.security.api_key_auth import ApiKeyRecord
+from api.storage import postgres as pg_store
 
 
 def _dummy_request() -> Request:
@@ -31,17 +33,18 @@ async def test_query_explain_true_returns_diagnostics(monkeypatch):
         {"document_id": str(uuid4()), "source_url": "https://example.com/doc5", "content": "Chunk 5", "score": 0.71, "match_source": "dense"},
     ]
 
-    async def fake_rpc(fn_name, params):
+    async def fake_rpc(fn_name, *args):
         return mock_rows
 
-    async def fake_embed(texts):
+    async def fake_embed(texts, **_kw):
         return [[0.1] * 768]
 
     async def fake_generate(q, ctxs, temp):
         return "Explanation test answer."
 
-    monkeypatch.setattr(query_module, "execute_rpc", fake_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", fake_rpc)
     monkeypatch.setattr(query_module, "embed_texts", fake_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", fake_embed)
     monkeypatch.setattr(query_module, "generate_response", fake_generate)
 
     req = query_module.QueryRequest(query="How does vector search work?", explain=True)
@@ -65,17 +68,18 @@ async def test_query_explain_false_omits_diagnostics(monkeypatch):
         {"document_id": str(uuid4()), "source_url": "https://example.com/doc", "content": "Chunk", "score": 0.9, "match_source": "dense"}
     ]
 
-    async def fake_rpc(fn_name, params):
+    async def fake_rpc(fn_name, *args):
         return mock_rows
 
-    async def fake_embed(texts):
+    async def fake_embed(texts, **_kw):
         return [[0.1] * 768]
 
     async def fake_generate(q, ctxs, temp):
         return "Answer without explanation."
 
-    monkeypatch.setattr(query_module, "execute_rpc", fake_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", fake_rpc)
     monkeypatch.setattr(query_module, "embed_texts", fake_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", fake_embed)
     monkeypatch.setattr(query_module, "generate_response", fake_generate)
 
     req = query_module.QueryRequest(query="Standard query", explain=False)
@@ -91,18 +95,19 @@ async def test_query_stream_explain_true(monkeypatch):
         {"document_id": str(uuid4()), "source_url": "https://example.com/stream", "content": "Stream chunk", "score": 0.85, "match_source": "dense"}
     ]
 
-    async def fake_rpc(fn_name, params):
+    async def fake_rpc(fn_name, *args):
         return mock_rows
 
-    async def fake_embed(texts):
+    async def fake_embed(texts, **_kw):
         return [[0.1] * 768]
 
     async def fake_stream_gen(q, ctxs, temp):
         yield "Streamed "
         yield "explanation answer."
 
-    monkeypatch.setattr(query_module, "execute_rpc", fake_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", fake_rpc)
     monkeypatch.setattr(query_module, "embed_texts", fake_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", fake_embed)
     monkeypatch.setattr(query_module, "generate_stream_response", fake_stream_gen)
 
     req = query_module.QueryRequest(query="Stream explain query", explain=True)

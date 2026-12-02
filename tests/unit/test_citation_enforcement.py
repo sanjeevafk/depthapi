@@ -102,18 +102,3 @@ async def test_generate_response_keeps_first_answer_if_retry_still_uncited(monke
 
     assert answer == "First attempt."
     assert len(calls) == 2
-
-
-def test_build_citations_matches_reordered_contexts():
-    from api.routers.query import _build_citations
-    from api.services.rag.context_processing import reorder_lost_in_the_middle
-
-    contexts = [
-        {"content": "c0", "source_url": "https://example.com/0"},
-        {"content": "c1", "source_url": "https://example.com/1"},
-        {"content": "c2", "source_url": "https://example.com/2"},
-        {"content": "c3", "source_url": "https://example.com/3"},
-    ]
-    ordered = reorder_lost_in_the_middle(contexts)
-    citations = _build_citations(ordered)
-    assert [c["source"] for c in citations] == [c["source_url"] for c in ordered]

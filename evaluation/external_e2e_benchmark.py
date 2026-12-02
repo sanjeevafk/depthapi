@@ -36,21 +36,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from api.adapters import pg_adapter
 from api.config import get_settings
-from api.routers.ingest import _chunk_document, _store_document
-from api.routers.query import QueryRequest, _retrieve, _select_prompt_contexts
+from api.routers.ingest import _chunk_document
 from api.services.inference.inference import (
     _citation_system_prompt,
     _numbered_sources,
     looks_like_abstention,
+    prepare_prompt_contexts,
+    reorder_lost_in_the_middle,
+    select_prompt_contexts,
     strip_thinking_blocks,
 )
-from api.services.rag.context_processing import reorder_lost_in_the_middle
-from api.services.rag.embeddings import _encode_with_local_model, _vector_literal, get_local_transformer
+from api.services.rag.embeddings import _encode_with_local_model, get_local_transformer
 from api.services.rag.graph.concept_extractor import extract_concepts_and_edges
 from api.services.rag.reranker import get_reranker_service
-from api.services.security.api_key_auth import ApiKeyRecord
+from api.services.rag.retrieval import retrieve
+from api.storage import postgres as pg_store
 from bench.evaluate import compute_metrics
 from bench.prepare import CACHE_ROOT
 from scripts.benchmark_beir import bm25_tokenize, build_lexical_index
@@ -196,7 +197,7 @@ async def bulk_load_db(
         show_progress_bar=True,
     )
     print(f"[Embed {model_name}] Embedded {len(all_chunk_texts)} chunks in {time.perf_counter() - t0:.1f}s")
-    emb_literals = [_vector_literal(row.round(8).tolist()) for row in embs_np]
+    emb_vectors = embs_np.round(8).tolist()
 
     # 3. Persist concurrently into Postgres
     pool = await asyncpg.create_pool(dsn, min_size=4, max_size=8)
@@ -209,7 +210,7 @@ async def bulk_load_db(
         async with sem:
             async with pool.acquire() as conn:
                 async with conn.transaction():
-                    resp = await _store_document(
+                    resp = await pg_store.store_document(
                         conn,
                         raw_text=rec["raw_text"],
                         content_hash=rec["content_hash"],
@@ -221,11 +222,11 @@ async def bulk_load_db(
                         collection_name=collection_name,
                         user_metadata={"ext_title": rec["title"]},
                         chunks=rec["chunks"],
-                        embeddings=emb_literals[s:e],
+                        embeddings=emb_vectors[s:e],
                         graph=rec["graph"],
                     )
-                    title_to_doc_id[rec["title"]] = resp.document_id
-                    hash_to_doc_id[rec["content_hash"]] = resp.document_id
+                    title_to_doc_id[rec["title"]] = resp["document_id"]
+                    hash_to_doc_id[rec["content_hash"]] = resp["document_id"]
 
     await asyncio.gather(*(_persist_one(r) for r in doc_records))
     for r in doc_records:
@@ -290,7 +291,7 @@ async def retrieve_phase(
     retrieval_out["bm25_rag"] = bm25_rows
 
     # 2. Postgres arms for both embedders
-    fake_key = ApiKeyRecord(id=str(DEV_API_KEY_UUID), plan="pro", is_pro=True)
+    settings = get_settings()
     for tag, model_name, db_name in EMBEDDER_SPECS:
         dsn = f"{db_base_url.rstrip('/')}/{db_name}"
         os.environ["DATABASE_URL"] = dsn
@@ -299,21 +300,21 @@ async def retrieve_phase(
         os.environ["EMBEDDING_DIMENSION"] = "768"
         os.environ["EMBEDDING_STRICT"] = "1"
         get_settings.cache_clear()
+        settings = get_settings()
         get_local_transformer.cache_clear()
         get_reranker_service.cache_clear()
 
         title_to_doc_id = await bulk_load_db(dsn=dsn, model_name=model_name, corpus=corpus)
         doc_id_to_title = {v: k for k, v in title_to_doc_id.items()}
 
-        await pg_adapter.init_pool(dsn)
+        await pg_store.init_pool(dsn)
         try:
-            async with pg_adapter.get_pool().acquire() as conn:
+            async with pg_store.get_pool().acquire() as conn:
                 await conn.execute("SET hnsw.ef_search = 64;")
 
             # Warmup
             for wq in queries[:5]:
-                req = QueryRequest(query=wq["question"], depth=3, bypass_cache=True)
-                await _retrieve(req, fake_key)
+                await retrieve(query=wq["question"], api_key_id=str(DEV_API_KEY_UUID), depth=3)
 
             for arm_name, mode in [
                 (f"vanilla_dense_{tag}", "vanilla"),
@@ -325,18 +326,27 @@ async def retrieve_phase(
                     t0 = time.perf_counter()
                     if mode == "vanilla":
                         q_emb = (await _embed_query_direct(q["question"]))[0]
-                        rows = await pg_adapter.execute_rpc(
-                            "dense_search_v5",
-                            {"query_embedding": q_emb, "collection_filter": None, "api_key_filter": DEV_API_KEY_UUID},
+                        hits = await pg_store.search_dense(
+                            query_embedding=q_emb,
+                            collection_id=None,
+                            api_key_id=DEV_API_KEY_UUID,
                         )
-                        ctxs = rows[:5]
+                        ctxs = [h.to_dict() for h in hits[:5]]
                         ordered = ctxs
                         conf = "high" if ctxs else "insufficient"
                         meta = {"retrieval_mode": "dense_vanilla", "rerank_applied": False, "graph_hops": 0}
                     else:
                         depth = 3 if mode == "d3" else 5
-                        req = QueryRequest(query=q["question"], depth=depth, bypass_cache=True, explain=True)
-                        ctxs, ordered, meta, _, conf = await _retrieve(req, fake_key)
+                        res = await retrieve(
+                            query=q["question"],
+                            api_key_id=str(DEV_API_KEY_UUID),
+                            depth=depth,
+                            explain=True,
+                        )
+                        ctxs = [h.to_dict() for h in res.contexts]
+                        ordered = prepare_prompt_contexts(res.contexts, settings)
+                        meta = res.metadata
+                        conf = res.confidence
                     lat_ms = (time.perf_counter() - t0) * 1000.0
                     ret_doc_ids = [str(c.get("document_id") or "") for c in ctxs]
                     ret_titles = [doc_id_to_title.get(did, did) for did in ret_doc_ids]
@@ -353,7 +363,7 @@ async def retrieve_phase(
                     )
                 retrieval_out[arm_name] = arm_rows
         finally:
-            await pg_adapter.close_pool()
+            await pg_store.close_pool()
 
         get_local_transformer.cache_clear()
         get_reranker_service.cache_clear()
@@ -369,7 +379,7 @@ async def retrieve_phase(
     return retrieval_out
 
 
-async def _embed_query_direct(text: str) -> list[str]:
+async def _embed_query_direct(text: str) -> list[list[float]]:
     from api.services.rag.embeddings import embed_texts
 
     return await embed_texts([text], is_query=True)
@@ -550,7 +560,7 @@ async def generate_and_judge(
         q = q_by_id[qid]
         ordered = row["ordered_contexts"]
         if apply_prompt_cap and row.get("contexts"):
-            ordered = reorder_lost_in_the_middle(_select_prompt_contexts(row["contexts"], settings))
+            ordered = reorder_lost_in_the_middle(select_prompt_contexts(row["contexts"], settings))
         conf = row["confidence"]
         prompt_tokens = 0
         completion_tokens = 0

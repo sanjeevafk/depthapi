@@ -44,17 +44,37 @@ def get_client():
         return None
 
 
+async def close_client() -> None:
+    """Close the lazy async Redis client during application shutdown."""
+    global _client
+    if _client is not None:
+        close_fn = getattr(_client, "aclose", None) or getattr(_client, "close", None)
+        if close_fn is not None:
+            res = close_fn()
+            if hasattr(res, "__await__"):
+                await res
+        _client = None
+
+
 def cache_key(tenant_id: str, query: str, collection_id: str | None, depth: int,
               temperature: float, rerank: bool, use_trusted: bool,
               graph_hops: int | None, llm_model: str, explain: bool = False,
-              negative_terms: list[str] | None = None) -> str:
+              negative_terms: list[str] | None = None,
+              use_quality_signals: bool = False,
+              recency_weight: float = 0.3,
+              quality_weight: float = 0.3) -> str:
     """Generate a deterministic Redis cache key scoped by tenant/API key ID."""
+    settings = get_settings()
     neg_str = ",".join(sorted(t.strip().lower() for t in (negative_terms or []) if t.strip()))
     material = "|".join([
         f"v{CACHE_VERSION}", query.strip(),
         collection_id or "", str(depth), f"{temperature:.2f}",
         str(rerank), str(use_trusted), str(graph_hops), llm_model, str(explain),
         neg_str,
+        str(use_quality_signals), f"{recency_weight:.3f}", f"{quality_weight:.3f}",
+        str(getattr(settings, "embedding_model", "")),
+        str(getattr(settings, "reranker_model", "")),
+        str(getattr(settings, "prompt_max_context_chunks", "")),
     ])
     digest = hashlib.sha256(material.encode("utf-8"), usedforsecurity=False).hexdigest()
     return f"depthapi:q:{tenant_id}:{digest}"

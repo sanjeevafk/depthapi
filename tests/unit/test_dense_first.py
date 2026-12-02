@@ -7,7 +7,9 @@ import pytest
 from starlette.requests import Request
 
 from api.routers import query as query_module
+from api.services.rag import retrieval as retrieval_mod
 from api.services.security.api_key_auth import ApiKeyRecord
+from api.storage import postgres as pg_store
 
 
 def _dummy_request() -> Request:
@@ -30,7 +32,7 @@ def _run(monkeypatch, dense_rows, hybrid_rows=None, exc_dense=False, **req_kwarg
     calls: list[str] = []
     _FakeReranker.called = False
 
-    async def fake_rpc(fn_name, params):
+    async def fake_rpc(fn_name, *_args):
         calls.append(fn_name)
         if fn_name == "dense_search_v5":
             if exc_dense:
@@ -38,12 +40,13 @@ def _run(monkeypatch, dense_rows, hybrid_rows=None, exc_dense=False, **req_kwarg
             return _dense(dense_rows)
         return hybrid_rows if hybrid_rows is not None else []
 
-    async def fake_embed(texts):
-        return ["[" + ",".join(["0"] * 768) + "]"]
+    async def fake_embed(texts, **_kw):
+        return [[0.0] * 768]
 
-    monkeypatch.setattr(query_module, "execute_rpc", fake_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", fake_rpc)
     monkeypatch.setattr(query_module, "embed_texts", fake_embed)
-    monkeypatch.setattr(query_module, "get_reranker_service", lambda: _FakeReranker())
+    monkeypatch.setattr(retrieval_mod, "embed_texts", fake_embed)
+    monkeypatch.setattr(retrieval_mod, "get_reranker_service", lambda: _FakeReranker())
 
     req = query_module.QueryRequest(query="What is DepthAPI?", **req_kwargs)
     return req, calls
@@ -115,14 +118,15 @@ async def test_citations_enforced_flag_on_fallback_answer(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_query_bypasses_everything_without_contexts(monkeypatch):
-    async def fake_rpc(fn_name, params):
+    async def fake_rpc(fn_name, *_args):
         return []
 
-    async def fake_embed(texts):
-        return ["[0]"]
+    async def fake_embed(texts, **_kw):
+        return [[0.0]]
 
-    monkeypatch.setattr(query_module, "execute_rpc", fake_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", fake_rpc)
     monkeypatch.setattr(query_module, "embed_texts", fake_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", fake_embed)
 
     req = query_module.QueryRequest(query="Nothing matches this?", rerank=False)
     res = await query_module.query(

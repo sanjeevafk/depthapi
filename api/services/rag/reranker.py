@@ -6,9 +6,12 @@ import asyncio
 import functools
 import logging
 import os
+from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from api.config import get_settings
+from api.domain.models import ChunkHit
 
 logger = logging.getLogger(__name__)
 
@@ -55,34 +58,44 @@ class RerankerService:
         return self.model
 
     async def rerank(
-        self, query: str, candidates: list[dict[str, Any]], top_n: int = 10
-    ) -> list[dict[str, Any]]:
-        """
-        Re-scores and re-sorts candidates based on the query.
-        Falls back gracefully to original candidate order if the model is unavailable.
-        """
-        if not candidates:
+        self, query: str, candidates: Sequence[ChunkHit | dict[str, Any]], top_n: int = 10
+    ) -> list[Any]:
+        """Re-score and re-sort candidates, preserving input type (ChunkHit or dict)."""
+        cand_list = list(candidates)
+        if not cand_list:
             return []
 
         model = await asyncio.to_thread(self._ensure_model)
         if model is None:
-            return candidates[:top_n]
+            return cand_list[:top_n]
 
         try:
-            pairs = [[query, c.get("content", "")] for c in candidates]
+            pairs = [
+                [query, c.content if isinstance(c, ChunkHit) else c.get("content", "")]
+                for c in cand_list
+            ]
             scores = await asyncio.to_thread(model.predict, pairs)
 
-            scored: list[dict[str, Any]] = []
-            for i, candidate in enumerate(candidates):
-                item = dict(candidate)
-                item["rerank_score"] = float(scores[i])
-                scored.append(item)
+            scored: list[Any] = []
+            for i, candidate in enumerate(cand_list):
+                score_val = float(scores[i])
+                scale = "prob" if 0.0 <= score_val <= 1.0 else "logit"
+                if isinstance(candidate, ChunkHit):
+                    scored.append(replace(candidate, rerank_score=score_val, rerank_scale=scale))
+                else:
+                    item = dict(candidate)
+                    item["rerank_score"] = score_val
+                    item["rerank_scale"] = scale
+                    scored.append(item)
 
-            scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+            scored.sort(
+                key=lambda x: x.rerank_score if isinstance(x, ChunkHit) else x["rerank_score"],
+                reverse=True,
+            )
             return scored[:top_n]
         except Exception as exc:
             logger.warning("Rerank inference failed: %s", exc)
-            return candidates[:top_n]
+            return cand_list[:top_n]
 
 
 @functools.cache

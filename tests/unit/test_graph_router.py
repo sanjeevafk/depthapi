@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from api.services.rag.graph.router import detect_graph_hops
+from api.services.rag.retrieval import detect_graph_hops
 
 
 @pytest.mark.parametrize(
