@@ -116,3 +116,8 @@ results.tsv
 *.bundle
 
 
+# Local benchmark writeup & figures
+docs/benchmarks/depthapi_engineering_writeup.md
+docs/benchmarks/figures/
+docs/plans/
+excalidraw.log
