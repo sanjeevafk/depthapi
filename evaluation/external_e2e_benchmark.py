@@ -155,7 +155,6 @@ async def bulk_load_db(
     # 1. Chunk & extract graph offline
     doc_records: list[dict[str, Any]] = []
     all_chunk_texts: list[str] = []
-    chunk_slices: list[tuple[int, int]] = []
     col_id = uuid5(NAMESPACE_URL, f"collection:{collection_name}")
 
     for title, text in corpus.items():
@@ -540,7 +539,7 @@ async def generate_and_judge(
     sem = asyncio.Semaphore(max(1, concurrency))
     final_arms: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     write_lock = asyncio.Lock()
-    gen_max_tok = 1024 if mode == "responses" else 128
+    gen_max_tok = 4096 if mode == "responses" else 128
     judge_max_tok = 512 if mode == "responses" else 96
 
     async def _run_one(arm: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -714,8 +713,8 @@ def summarize_and_save(
     md_lines = [
         "# Track B External E2E Comparative Benchmark (HotpotQA 200q + Unanswerable 50q)",
         "",
-        "| Arm | Doc R@5 | Doc MRR@10 | EM | Token F1 | Judge Acc | Refusal Acc (50q) | Cite Valid | p50 ms | p95 ms | Avg Tokens |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Doc R@5 | Doc MRR@10 | EM | Token F1 | Judge Acc | Refusal Acc (50q) | Cite Valid | Gold Cited | p50 ms | p95 ms | Avg Tokens |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for arm, rows in final_arms.items():
@@ -736,6 +735,7 @@ def summarize_and_save(
             "judge_f1_agreement": round(float(np.mean(agree)), 4) if agree else 0.0,
             "refusal_acc_50q": round(float(np.mean([1.0 if r["refused"] else 0.0 for r in unans])), 4) if unans else 0.0,
             "cite_valid_rate": round(float(np.mean([r["cite_valid_rate"] for r in ans])), 4),
+            "gold_cited": round(float(np.mean([1.0 if r.get("gold_cited") else 0.0 for r in ans])), 4),
             "p50_ms": round(float(np.percentile(lats, 50)), 2),
             "p95_ms": round(float(np.percentile(lats, 95)), 2),
             "rerank_rate": round(float(np.mean([1.0 if r["rerank_applied"] else 0.0 for r in rows])), 4),
@@ -745,7 +745,7 @@ def summarize_and_save(
         md_lines.append(
             f"| `{arm}` | {stats['doc_recall@5']:.4f} | {stats['doc_mrr@10']:.4f} | {stats['em']:.4f} | {stats['f1']:.4f} | "
             f"{stats['judge_acc']:.4f} | {stats['refusal_acc_50q']:.4f} | {stats['cite_valid_rate']:.4f} | "
-            f"{stats['p50_ms']:.1f} | {stats['p95_ms']:.1f} | {stats['avg_tokens']:.0f} |"
+            f"{stats['gold_cited']:.4f} | {stats['p50_ms']:.1f} | {stats['p95_ms']:.1f} | {stats['avg_tokens']:.0f} |"
         )
 
     (OUT_DIR / f"{report_prefix}.json").write_text(json.dumps(table, indent=2), encoding="utf-8")

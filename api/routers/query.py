@@ -436,12 +436,15 @@ async def _retrieve(
     if should_rerank and contexts:
         try:
             top_n = 7 if req.depth == 5 else 5
-            reranked = await get_reranker_service().rerank(clean_query, contexts, top_n=len(contexts))
-            blend_alpha = getattr(get_settings(), "rerank_blend_alpha", 0.0)
+            settings = get_settings()
+            rerank_k = getattr(settings, "rerank_top_k", 10)
+            candidates = contexts[:rerank_k] if rerank_k and rerank_k > 0 else contexts
+            reranked = await get_reranker_service().rerank(clean_query, candidates, top_n=len(candidates))
+            blend_alpha = getattr(settings, "rerank_blend_alpha", 0.0)
             if blend_alpha > 0.0 and len(reranked) > 1:
                 ce_rank = {id(c): i for i, c in enumerate(reranked)}
                 # Match by content/document_id fallback if reranker copied dicts
-                by_key = {(c.get("document_id"), c.get("content")): i for i, c in enumerate(contexts)}
+                by_key = {(c.get("document_id"), c.get("content")): i for i, c in enumerate(candidates)}
                 reranked = sorted(
                     reranked,
                     key=lambda c: (1.0 - blend_alpha) * (1.0 / (60.0 + ce_rank.get(id(c), 0) + 1))

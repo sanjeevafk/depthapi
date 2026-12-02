@@ -76,5 +76,6 @@ select = ["E", "F", "W", "I"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
+"evaluation/*" = ["E402"]
 "scripts/*" = ["E402"]
 "tests/*" = ["E741", "F841"]

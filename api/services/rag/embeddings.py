@@ -90,10 +90,24 @@ def get_local_transformer(
         from sentence_transformers import SentenceTransformer
 
         log.info("Loading local embedding model: %s", model_name)
-        model = SentenceTransformer(model_name)
+        is_gemma = "embeddinggemma" in model_name.lower()
+        st_kwargs: dict[str, Any] = {}
+        if is_gemma:
+            try:
+                import torch
+
+                if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+                    st_kwargs["model_kwargs"] = {"torch_dtype": torch.bfloat16}
+            except Exception:
+                pass
+        try:
+            model = SentenceTransformer(model_name, **st_kwargs)
+        except TypeError:
+            model = SentenceTransformer(model_name)
         if max_seq_length:
             model.max_seq_length = max_seq_length
-        if fp16:
+        # EmbeddingGemma degrades/NaNs under fp16; only apply .half() to non-Gemma models.
+        if fp16 and not is_gemma:
             import torch
 
             if torch.cuda.is_available():
@@ -117,6 +131,7 @@ def _encode_with_local_model(
     batch_size: int = 64,
     dim: int | None = None,
     show_progress_bar: bool = False,
+    titles: Sequence[str] | None = None,
 ) -> Any:
     import numpy as np
 
@@ -133,6 +148,14 @@ def _encode_with_local_model(
         if is_query and hasattr(model, "encode_query"):
             embs = model.encode_query(
                 text_list, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=show_progress_bar
+            )
+        elif (not is_query) and titles is not None:
+            formatted = [
+                f"title: {(title or '').strip() or 'none'} | text: {text}"
+                for title, text in zip(titles, text_list)
+            ]
+            embs = model.encode(
+                formatted, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=show_progress_bar
             )
         elif (not is_query) and hasattr(model, "encode_document"):
             embs = model.encode_document(

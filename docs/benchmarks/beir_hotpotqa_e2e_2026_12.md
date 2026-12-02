@@ -139,9 +139,15 @@ Re-evaluated against the cached `track_b_retrieval_cache.json` after landing `pr
 
 ### Takeaways from `Qwen3.5-4B` -> `muse-ember-1.0` + `cap=5`
 
-- **`depthapi_d5_gemma` takes #1 overall:** With `prompt_max_context_chunks = 5` eliminating tail distractor bloat (`1106.3` vs `1093.5` avg tokens on `vanilla_dense_gemma`), `depthapi_d5_gemma` led **all 8 arms** on **EM (`0.6300`)**, **Token F1 (`0.7661`)**, **Doc R@5 (`0.9500`)**, **Gold Cited (`0.8850`)**, **Cite Valid (`1.0000`)**, and **Judge Acc (`0.8550`, `+31.0 pp` over `closed_book`, `+8.5 pp` over `bm25_rag`)** alongside **`94%` unanswerable refusal accuracy**.
-- **Consistent DepthAPI lift on `pplx` too:** Over `vanilla_dense_pplx`, `depthapi_d5_pplx` gained **`+4.5 pp` EM** (`0.5650 -> 0.6100`), **`+3.9 pp` Token F1**, and **`+3.5 pp` Judge Acc** (`0.7650 -> 0.8000`, `depthapi_d3_pplx` `0.8050`).
-- **Context cap impact:** Generation prompt input tokens across all 8 arms dropped from **`1,655,957`** (uncapped) to **`1,364,363`** (`-17.6%` overall, `-28%` context tokens on `d3`/`d5` Gemma).
+- **`depthapi_d5_gemma` leads on retrieval/EM/citations and ties on Judge Acc:** With `prompt_max_context_chunks = 5` eliminating tail distractor bloat (`1106.3` vs `1093.5` avg tokens on `vanilla_dense_gemma`), `depthapi_d5_gemma` led on **EM (`0.6300`)**, **Token F1 (`0.7661`)**, **Doc R@5 (`0.9500`, `+1.75 pp`, paired bootstrap `P(>0)=0.971`)**, **Gold Cited (`0.8850`)**, **Cite Valid (`1.0000`)**, and **Refusal (`0.9400`)**, while **tying `vanilla_dense_gemma` on Judge Acc (`0.8550`)** (`+0.5 pp` EM and `+0.1 pp` F1 over `vanilla_dense_gemma` are within 200q sampling variance).
+- **Clearer E2E lift on `pplx` (where dense baseline has more headroom):** Over `vanilla_dense_pplx` (`R@5 = 0.8725`), `depthapi_d5_pplx` gained **`+4.5 pp` EM** (`0.5650 -> 0.6100`, `P=0.973`), **`+3.9 pp` Token F1** (`P=0.965`), and **`+3.5 pp` Judge Acc** (`0.7650 -> 0.8000`; `depthapi_d3_pplx` `0.8050`).
+- **Context cap impact:** Generation prompt input tokens across all 8 arms shifted from `1,655,957` (`Qwen3.5-4B`, uncapped) to `1,364,363` (`muse-ember-1.0`, `cap=5`); because those runs use different tokenizers, the cleanest isolation of `cap=5` is comparing `d3`/`d5` Gemma (`-29.2%` / `-29.7%` prompt tokens) against `vanilla_dense_gemma` (`-5.5%` tokenizer/prompt baseline shift).
+
+### Methodology & Run Caveats (`muse-ember-1.0`)
+
+- **`closed_book` 1,024-token reasoning truncation:** Because `/v1/responses` counts reasoning tokens inside `max_output_tokens = 1024`, **`53/250` `closed_book` calls** (`43/200` answerable, `10/50` unanswerable), `3/250` `vanilla_dense_gemma` calls, and `1/250` `depthapi_d3_pplx` call hit the `1024`-token cap before emitting a message block. On the `157` non-truncated `closed_book` answerable queries, `Judge Acc` was `0.6943` and `EM` was `0.5032` (vs. `0.5450` / `0.3950` overall). `evaluation/external_e2e_benchmark.py` now sets `max_output_tokens = 4096` for `/v1/responses`.
+- **Self-judging:** Both Track B runs used the evaluated generator model as the LLM judge (`judge_f1_agreement` was `0.925`–`0.950` on `muse-ember-1.0`, `0.825`–`0.935` on `Qwen3.5-4B`).
+- **Which DepthAPI mechanisms fired in Track B:** Track B ran with `crag_insufficient_threshold = None` (so `confidence == "high"` for all `250/250` queries and refusal accuracy reflects prompt-level abstention rather than CRAG gating), and `detect_graph_hops` fired on `6/250` HotpotQA queries (`244/250` Gemma queries took the `dense_search_v5` + gated/forced rerank + `cap=5` U-ordering path).
 
 ---
 

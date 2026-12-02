@@ -146,3 +146,89 @@ def test_extract_responses_text_and_content_policy():
     }
     assert _extract_responses_text(payload) == "Answer [1].\nFinal answer: Paris"
     assert issubclass(ContentPolicyError, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_query_rerank_respects_rerank_top_k(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from api.config import get_settings
+    from api.routers.query import QueryRequest, _retrieve
+    from api.services.security.api_key_auth import ApiKeyRecord
+
+    monkeypatch.setenv("RERANK_TOP_K", "10")
+    get_settings.cache_clear()
+    fake_key = ApiKeyRecord(id="00000000-0000-0000-0000-000000000001", plan="pro", is_pro=True)
+    hybrid_25 = [{"document_id": f"d{i}", "content": f"Chunk {i}", "score": 0.03 - i * 0.001} for i in range(25)]
+    captured_n: list[int] = []
+
+    async def fake_rerank(q, candidates, top_n=10):
+        captured_n.append(len(candidates))
+        return [{**c, "rerank_score": 1.0} for c in candidates]
+
+    mock_reranker = AsyncMock()
+    mock_reranker.rerank = fake_rerank
+
+    try:
+        with patch("api.routers.query.execute_rpc", AsyncMock(side_effect=[[], hybrid_25])), patch(
+            "api.routers.query.embed_texts", AsyncMock(return_value=["[" + ",".join(["0"] * 768) + "]"])
+        ), patch("api.routers.query.get_reranker_service", return_value=mock_reranker):
+            await _retrieve(QueryRequest(query="What is Redis?", depth=3, bypass_cache=True), fake_key)
+        assert captured_n == [10]
+    finally:
+        monkeypatch.delenv("RERANK_TOP_K", raising=False)
+        get_settings.cache_clear()
+
+
+def test_gemma_title_formatting_and_summarize_gold_cited(tmp_path):
+    import json
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from evaluation import external_e2e_benchmark as bench_mod
+
+    fake_model = MagicMock()
+    fake_model.encode.return_value = np.ones((2, 4), dtype=np.float32)
+    emb_module._encode_with_local_model(
+        fake_model,
+        "google/embeddinggemma-2",
+        ["body one", "body two"],
+        is_query=False,
+        titles=["Doc A", ""],
+    )
+    encoded_inputs = fake_model.encode.call_args.args[0]
+    assert encoded_inputs == ["title: Doc A | text: body one", "title: none | text: body two"]
+
+    orig_out = bench_mod.OUT_DIR
+    bench_mod.OUT_DIR = tmp_path
+    try:
+        bench_mod.summarize_and_save(
+            {
+                "arm1": [
+                    {
+                        "unanswerable": False,
+                        "recall@5": 1.0,
+                        "recall@10": 1.0,
+                        "mrr@10": 1.0,
+                        "ndcg@10": 1.0,
+                        "em": 1.0,
+                        "f1": 1.0,
+                        "judge_correct": 1,
+                        "refused": False,
+                        "cite_valid_rate": 1.0,
+                        "gold_cited": True,
+                        "latency_ms": 10.0,
+                        "rerank_applied": False,
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                    }
+                ]
+            },
+            report_prefix="test_rep",
+        )
+        saved = json.loads((tmp_path / "test_rep.json").read_text(encoding="utf-8"))
+        assert saved["arm1"]["gold_cited"] == 1.0
+        assert "Gold Cited" in (tmp_path / "test_rep.md").read_text(encoding="utf-8")
+    finally:
+        bench_mod.OUT_DIR = orig_out

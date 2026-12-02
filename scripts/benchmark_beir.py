@@ -48,6 +48,7 @@ def _encode_texts(
     dim: int | None = None,
     is_query: bool = False,
     model_name: str = "",
+    titles: list[str] | None = None,
 ) -> np.ndarray:
     """Embed texts using local model adapter when available, else API/hash embed_texts."""
     if model is not None:
@@ -59,6 +60,7 @@ def _encode_texts(
             batch_size=batch_size,
             dim=dim,
             show_progress_bar=len(texts) > 32,
+            titles=titles,
         )
 
     vectors: list[list[float]] = []
@@ -368,9 +370,10 @@ def evaluate(
             "No local embedding model available (is sentence-transformers installed?); "
             "refusing to benchmark with hash embeddings."
         )
+    is_gemma = "embeddinggemma" in resolved_model.lower()
     if model is not None and max_seq_length is not None:
         model.max_seq_length = max_seq_length
-    if model is not None and fp16:
+    if model is not None and fp16 and not is_gemma:
         try:
             import torch
 
@@ -379,12 +382,21 @@ def evaluate(
         except Exception:
             pass
     if corpus_emb_matrix is None:
-        corpus_texts = [corpus[did] for did in doc_ids]
+        doc_titles = [titles.get(did, "") for did in doc_ids] if titles else None
+        if titles and is_gemma:
+            corpus_texts = [
+                corpus[did][len(titles[did]) :].lstrip()
+                if titles.get(did) and corpus[did].startswith(titles[did])
+                else corpus[did]
+                for did in doc_ids
+            ]
+        else:
+            corpus_texts = [corpus[did] for did in doc_ids]
         t0 = time.perf_counter()
         corpus_emb_matrix = _encode_texts(
-            corpus_texts, model, batch_size=batch_size, dim=dim, model_name=resolved_model
+            corpus_texts, model, batch_size=batch_size, dim=dim, model_name=resolved_model, titles=doc_titles
         )
-        if fp16:
+        if fp16 and not is_gemma:
             corpus_emb_matrix = corpus_emb_matrix.astype(np.float16)
         mode_label = "local SentenceTransformer" if model is not None else "API/fallback embed_texts"
         print(f"Corpus embedded via {mode_label} in {time.perf_counter() - t0:.2f}s (Shape: {corpus_emb_matrix.shape})")

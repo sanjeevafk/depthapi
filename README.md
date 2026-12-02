@@ -6,11 +6,11 @@ DepthAPI is a local-first retrieval-augmented generation (RAG) engine built on *
 
 ## Why DepthAPI
 
-- **One datastore, no separate vector or graph DB:** `halfvec` HNSW vector search, BM25/FTS lexical search, concept-graph edges, ingestion queues, and API key auth all live in PostgreSQL (`db/migrations/`).
+- **One datastore, no separate vector or graph DB:** `pgvector` HNSW vector search (`vector(768)`, plus optional `halfvec` schema in `006_halfvec_hnsw.sql`), BM25/FTS lexical search, concept-graph edges, ingestion queues, and API key auth all live in PostgreSQL (`db/migrations/`).
 - **Dense-first with weighted RRF fallback:** Strong semantic matches (`dense_search_v5`) are served directly without paying lexical/rerank overhead; weaker or ambiguous queries fall back to weighted Reciprocal Rank Fusion (`1.5` dense / `0.5` lexical via `hybrid_search*_v7`).
 - **Intent-gated graph traversal:** Concept-graph hops are off by default to prevent topic drift on factual lookups, and engage automatically when relational, dependency, or lineage intent is detected (`api/services/rag/graph/router.py`).
-- **Similarity-gated reranking:** At depths 3–4, `BAAI/bge-reranker-base` is skipped when dense cosine similarity is already at or above `rerank_skip_similarity` (`0.8`), avoiding unnecessary latency where vector search is already confident.
-- **CRAG confidence gating & Lost-in-the-Middle ordering:** Refuses to synthesize when retrieval confidence is `insufficient`, and orders selected chunks into a U-shape (`[0, 2, 4, 3, 1]`) so the highest-scoring evidence sits at the start and end of the prompt.
+- **Similarity-gated ModernBERT reranking:** At depths 3–4, `cross-encoder/ettin-reranker-150m-v1` (top-`10` candidates) is skipped when dense cosine similarity is already at or above `rerank_skip_similarity` (`0.8`), avoiding unnecessary latency where vector search is already confident.
+- **Confidence gating & prompt-budget decoupling:** Supports configurable CRAG refusal gating (`crag_insufficient_threshold`), caps generation input at `prompt_max_context_chunks` (`5`) while preserving full `contexts` metadata, and orders prompt chunks into a U-shape (`[0, 2, 4, 3, 1]`).
 
 ---
 
@@ -30,11 +30,11 @@ flowchart TD
     DF -- "Weak / Graph Intent" --> HYB["Weighted RRF v7 (+ 1-hop/2-hop Graph)"]
     HYB --> NEG
     NEG --> RR{"Depth 5 OR (rerank & score < 0.8)?"}
-    RR -- Yes --> CE["CrossEncoder Rerank (BAAI/bge-reranker-base)"]
+    RR -- Yes --> CE["CrossEncoder Rerank (ettin-reranker-150m-v1, top-10)"]
     RR -- No --> CRAG
     CE --> CRAG
     CRAG -- "insufficient" --> REFUSE["Return Insufficient-Context Refusal"]
-    CRAG -- "low / medium / high" --> LITM["U-Shaped Reordering + LLM Synthesis [N]"]
+    CRAG -- "low / medium / high" --> LITM["Cap Top-5 + U-Shaped Reordering + LLM Synthesis [N]"]
 ```
 
 ---
@@ -45,35 +45,38 @@ flowchart TD
 |---|---|---|---|
 | **1–2** | Direct lookup on `knowledge_concepts` (2 or 4 concepts), falling back to hybrid search if empty | Skipped | Off |
 | **3–4** | Dense-first (`dense_search_v5`), falling back to weighted RRF (`v7`) when dense hits are weak (`< 5` results or `< 0.5` similarity) | Runs only if top dense similarity `< 0.8` | Auto-detected from relational/lineage intent (or manual `graph_hops`) |
-| **5** | Dense-first with weighted RRF (`v7`) fallback | Forced (`top_n=7`) | Auto-detected or manual `graph_hops` |
+| **5** | Dense-first with weighted RRF (`v7`) fallback | Forced (`top_n=7`, prompt capped at `5`) | Auto-detected or manual `graph_hops` |
 
 ---
 
 ## Retrieval Benchmarks
 
-Measured on Google Colab T4 GPU with `google/embeddinggemma-2` (`--max-seq-length 512 --fp16`), weighted RRF (`1.5` dense / `0.5` lexical), and `BAAI/bge-reranker-base` (top-25). Full tables and notes are in [docs/benchmarks/](docs/benchmarks/).
+Measured on Google Colab T4 GPU (`google/embeddinggemma-2` 768d in `fp32` / `perplexity-ai/pplx-embed-v2-context-0.6b` 768d, weighted RRF `1.5` dense / `0.5` lexical, and `cross-encoder/ettin-reranker-150m-v1` top-10). Full tables, hardware details, and caveats are in [docs/benchmarks/beir_hotpotqa_e2e_2026_12.md](docs/benchmarks/beir_hotpotqa_e2e_2026_12.md).
 
-### SciFact (`5,183` docs, `300` queries)
+### Track A Held-Out Val (`depthapi_d3`, 768d average across `embeddinggemma-2` & `pplx-0.6b`)
 
-| Strategy | 256d NDCG@10 | 768d NDCG@10 | 768d Recall@10 | 768d MRR@10 |
-|---|---:|---:|---:|---:|
-| `dense` | 0.8009 | **0.8166** | 0.9021 | 0.7959 |
-| `lexical` | 0.5694 | 0.5694 | 0.6803 | 0.5381 |
-| `hybrid_rrf` | 0.7459 | 0.7575 | **0.9206** | 0.7108 |
-| `hybrid_rrf_rerank` | 0.7480 | 0.7601 | 0.8936 | 0.7229 |
+| Dataset | Baseline `nDCG@10` | Final (`19d6d6c`) `nDCG@10` | Delta |
+|---|---:|---:|---:|
+| NFCorpus | 0.3478 | **0.3605** | `+0.0127` |
+| SciFact | 0.7886 | **0.8031** | `+0.0145` |
+| ArguAna | 0.4810 | **0.5837** | **`+0.1027`** |
+| HotpotQA (`val`, 200q) | **0.9151** | 0.9045 | `-0.0106` |
+| **Composite `J_val`** | 0.8662 | **0.8948** | **`+0.0286`** |
 
-### Multi-Hop HotpotQA (`5,000` docs, `200` queries, 256d)
+### Live PostgreSQL Fidelity & Track B E2E (`HotpotQA` 200q + Unanswerable `50q`, `muse-ember-1.0` + `cap=5`)
 
-| Strategy | NDCG@10 | Recall@10 | MRR@10 | p50 (ms) | p95 (ms) |
-|---|---:|---:|---:|---:|---:|
-| `dense` | 0.9469 | 0.9625 | 0.9772 | 66.45 | 104.26 |
-| `lexical` | 0.8694 | 0.8850 | 0.9696 | 0.43 | 0.64 |
-| `hybrid_rrf` | 0.9428 | 0.9675 | 0.9840 | 0.08 | 0.10 |
-| `hybrid_graph_1hop` | 0.8975 | **0.9725** | 0.9325 | 0.56 | 2.02 |
-| `hybrid_rrf_rerank` | **0.9559** | **0.9725** | **0.9912** | 399.08 | 617.50 |
+- **Postgres Fidelity Gate (`hotpotqa_val`, 200q / 10k docs, `embeddinggemma-2` 768d, live SQL `_retrieve(depth=3)`):** `nDCG@10 = 0.9110`, `Recall@10 = 0.9325`, `MRR@10 = 0.9643`, `p50 = 123.91 ms`, `p95 = 202.68 ms`.
 
-- See [beir_small_embeddinggemma2_256d_baseline.md](docs/benchmarks/beir_small_embeddinggemma2_256d_baseline.md) for the 5-dataset 256d baseline (`scifact`, `nfcorpus`, `arguana`, `scidocs`, `fiqa`).
-- See [beir_ablation_and_rerankers.md](docs/benchmarks/beir_ablation_and_rerankers.md) for 256d vs. 768d ablations, HotpotQA graph-hop results, and reranker comparisons.
+| Arm | Doc R@5 | EM | Token F1 | Judge Acc | Refusal (50q) | Cite Valid | Gold Cited |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bm25_rag` | 0.8825 | 0.5550 | 0.6810 | 0.7700 | **0.9400** | **1.0000** | 0.8050 |
+| `vanilla_dense_gemma` | 0.9325 | 0.6250 | 0.7650 | **0.8550** | 0.9200 | 0.9900 | 0.8800 |
+| `depthapi_d5_gemma` | **0.9500** | **0.6300** | **0.7661** | **0.8550** | **0.9400** | **1.0000** | **0.8850** |
+| `vanilla_dense_pplx` | 0.8725 | 0.5650 | 0.6879 | 0.7650 | **0.9400** | **1.0000** | 0.8000 |
+| `depthapi_d5_pplx` | 0.9075 | 0.6100 | 0.7269 | 0.8000 | **0.9400** | **1.0000** | 0.8400 |
+
+- See [beir_hotpotqa_e2e_2026_12.md](docs/benchmarks/beir_hotpotqa_e2e_2026_12.md) for the full 8-arm matrices (`Qwen/Qwen3.5-4B` NF4 & `muse-ember-1.0`), `p50`/`p95` latencies, and run caveats.
+- See [beir_small_embeddinggemma2_256d_baseline.md](docs/benchmarks/beir_small_embeddinggemma2_256d_baseline.md) and [beir_ablation_and_rerankers.md](docs/benchmarks/beir_ablation_and_rerankers.md) for earlier Nov-2026 256d/768d BEIR and `bge-reranker-base` ablations.
 
 ---
 
@@ -94,7 +97,7 @@ Measured on Google Colab T4 GPU with `google/embeddinggemma-2` (`--max-seq-lengt
 docker compose up -d
 ```
 
-`docker-compose.yml` mounts migrations `001`–`007` and the dev API key seed (`db/seed/001_dev_api_key.sql`) automatically.
+`docker-compose.yml` mounts migrations `001`–`008` and the dev API key seed (`db/seed/001_dev_api_key.sql`) automatically.
 
 ### 2. Install & Start the API
 
