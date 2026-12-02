@@ -134,6 +134,22 @@ def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> 
     return results
 
 
+def _run_batch_resilient(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> list[dict[str, Any]]:
+    """Run batch on GPU, halving on CUDA OOM so ultra-long prompts never crash requests."""
+    try:
+        return _run_batch(tok, model, jobs, model_id)
+    except torch.OutOfMemoryError:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if len(jobs) <= 1:
+            raise
+        mid = len(jobs) // 2
+        print(f"[LLM] CUDA OOM on bs={len(jobs)}; splitting into {mid} + {len(jobs) - mid}", flush=True)
+        return _run_batch_resilient(tok, model, jobs[:mid], model_id) + _run_batch_resilient(
+            tok, model, jobs[mid:], model_id
+        )
+
+
 async def _batch_worker() -> None:
     queue: asyncio.Queue[_PendingJob] = _STATE["queue"]
     tok = _STATE["tok"]
@@ -157,7 +173,7 @@ async def _batch_worker() -> None:
                 break
 
         try:
-            responses = await asyncio.to_thread(_run_batch, tok, model, batch, model_id)
+            responses = await asyncio.to_thread(_run_batch_resilient, tok, model, batch, model_id)
             for job, resp in zip(batch, responses):
                 if not job.future.done():
                     job.future.set_result(resp)
