@@ -69,10 +69,11 @@ def _load_model(model_id: str, load_in_4bit: bool) -> tuple[Any, Any]:
 
 def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> list[dict[str, Any]]:
     prompts = [j.prompt for j in jobs]
-    max_new = max(1, max(j.max_tokens for j in jobs))
+    max_new = max(1, min(192, max(j.max_tokens for j in jobs)))
     do_sample = any(j.temperature > 0.05 for j in jobs)
     temp = max(j.temperature for j in jobs) if do_sample else None
 
+    t0 = time.perf_counter()
     inputs = tok(prompts, return_tensors="pt", padding=True).to(model.device)
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_new,
@@ -86,15 +87,20 @@ def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> 
         outputs = model.generate(**inputs, **gen_kwargs)
 
     padded_len = int(inputs["input_ids"].shape[1])
-    attn = inputs["attention_mask"]
+    attn_cpu = inputs["attention_mask"].cpu()
+    outputs_cpu = outputs.cpu()
+    del inputs, outputs
+    if torch.cuda.is_available() and padded_len > 1024:
+        torch.cuda.empty_cache()
+
     eos_id = tok.eos_token_id
     pad_id = tok.pad_token_id
 
     results: list[dict[str, Any]] = []
     now = int(time.time())
     for i, job in enumerate(jobs):
-        p_toks = int(attn[i].sum().item())
-        gen_seq = outputs[i][padded_len:].tolist()
+        p_toks = int(attn_cpu[i].sum().item())
+        gen_seq = outputs_cpu[i][padded_len:].tolist()
         if eos_id is not None and eos_id in gen_seq:
             gen_seq = gen_seq[: gen_seq.index(eos_id)]
         if pad_id is not None:
@@ -122,6 +128,9 @@ def _run_batch(tok: Any, model: Any, jobs: list[_PendingJob], model_id: str) -> 
                 },
             }
         )
+    dt = time.perf_counter() - t0
+    vram_gb = (torch.cuda.memory_allocated() / 1e9) if torch.cuda.is_available() else 0.0
+    print(f"[LLM] bs={len(jobs)} p_len={padded_len} max_new={max_new} dt={dt:.2f}s ({dt/len(jobs):.2f}s/req) vram={vram_gb:.2f}GB", flush=True)
     return results
 
 
