@@ -10,7 +10,9 @@ from fastapi import HTTPException
 from api.routers import query as query_module
 from api.routers.query import QueryRequest, query, query_stream
 from api.services import cache as cache_mod
+from api.services.rag import retrieval as retrieval_mod
 from api.services.security.api_key_auth import ApiKeyRecord
+from api.storage import postgres as pg_store
 
 
 def _key():
@@ -21,8 +23,9 @@ def _mocks(monkeypatch, answer="Mocked answer."):
     mock_rpc = AsyncMock(return_value=[{"document_id": "d1", "content": "Doc content", "score": 0.03}])
     mock_embed = AsyncMock(return_value=[[0.01] * 768])
     mock_gen = AsyncMock(return_value=answer)
-    monkeypatch.setattr(query_module, "execute_rpc", mock_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", mock_rpc)
     monkeypatch.setattr(query_module, "embed_texts", mock_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", mock_embed)
     monkeypatch.setattr(query_module, "generate_response", mock_gen)
     return mock_rpc, mock_gen
 
@@ -72,26 +75,21 @@ async def test_redis_down_serves_uncached(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_quota_exceeded_returns_429(monkeypatch, _isolated_query_cache):
-    _mocks(monkeypatch)
+async def test_quota_consumed_and_exceeded_returns_429(monkeypatch, _isolated_query_cache):
+    from api.config import get_settings
+
+    _mocks(monkeypatch, answer="A moderately long mocked answer that consumes more than ten tokens of quota.")
+    monkeypatch.setenv("DAILY_TOKEN_QUOTA_PER_USER", "15")
+    get_settings.cache_clear()
     key = _key()
-    _isolated_query_cache.store[cache_mod._quota_redis_key(key.id)] = "999999999"
+
+    first = await query(QueryRequest(query="Count my tokens?", bypass_cache=True), AsyncMock(), key)
+    assert first.answer.startswith("A moderately long")
 
     with pytest.raises(HTTPException) as exc_info:
-        await query(QueryRequest(query="Over quota?"), AsyncMock(), key)
+        await query(QueryRequest(query="Over quota now?", bypass_cache=True), AsyncMock(), key)
 
     assert exc_info.value.status_code == 429
-
-
-@pytest.mark.asyncio
-async def test_quota_consumed_on_miss(monkeypatch, _isolated_query_cache):
-    _mocks(monkeypatch)
-    key = _key()
-
-    await query(QueryRequest(query="Count me?"), AsyncMock(), key)
-
-    used = int(_isolated_query_cache.store[cache_mod._quota_redis_key(key.id)])
-    assert used > 0
 
 
 @pytest.mark.asyncio
@@ -115,7 +113,7 @@ async def test_stream_replays_cache_hit(monkeypatch, _isolated_query_cache):
     await query(QueryRequest(query="Stream me?"), AsyncMock(), key)
 
     mock_rpc = AsyncMock(side_effect=AssertionError("RPC must not run on stream hit"))
-    monkeypatch.setattr(query_module, "execute_rpc", mock_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", mock_rpc)
 
     resp = await query_stream(QueryRequest(query="Stream me?"), AsyncMock(), key)
     body = "".join([c.decode() if isinstance(c, bytes) else c async for c in resp.body_iterator])

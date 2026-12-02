@@ -20,11 +20,11 @@ async def test_confidence_high_with_good_rerank_scores():
     mock_reranker.rerank = AsyncMock(return_value=[{"document_id": "d1", "content": "Python is a language", "rerank_score": 2.5}])
     mock_gen = AsyncMock(return_value="Python is a language.")
 
-    with patch("api.routers.query.execute_rpc", mock_rpc), patch(
+    with patch("api.storage.postgres._fetch_rpc", mock_rpc), patch(
         "api.routers.query.embed_texts", mock_embed
-    ), patch("api.routers.query.get_reranker_service", return_value=mock_reranker), patch(
-        "api.routers.query.generate_response", mock_gen
-    ):
+    ), patch("api.services.rag.retrieval.embed_texts", mock_embed), patch(
+        "api.services.rag.retrieval.get_reranker_service", return_value=mock_reranker
+    ), patch("api.routers.query.generate_response", mock_gen):
         res = await query(req, request=AsyncMock(), _api_key=fake_key)
 
     assert res.metadata["confidence"] == "high"
@@ -43,11 +43,11 @@ async def test_confidence_low_with_negative_rerank_scores():
     mock_reranker.rerank = AsyncMock(return_value=[{"document_id": "d1", "content": "Distantly related content", "rerank_score": -3.5}])
     mock_gen = AsyncMock(return_value="Cautious answer.")
 
-    with patch("api.routers.query.execute_rpc", mock_rpc), patch(
+    with patch("api.storage.postgres._fetch_rpc", mock_rpc), patch(
         "api.routers.query.embed_texts", mock_embed
-    ), patch("api.routers.query.get_reranker_service", return_value=mock_reranker), patch(
-        "api.routers.query.generate_response", mock_gen
-    ):
+    ), patch("api.services.rag.retrieval.embed_texts", mock_embed), patch(
+        "api.services.rag.retrieval.get_reranker_service", return_value=mock_reranker
+    ), patch("api.routers.query.generate_response", mock_gen):
         res = await query(req, request=AsyncMock(), _api_key=fake_key)
 
     assert res.metadata["confidence"] == "low"

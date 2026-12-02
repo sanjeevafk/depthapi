@@ -8,7 +8,9 @@ import pytest
 
 from api.routers import query as query_module
 from api.routers.query import QueryRequest, query
+from api.services.rag import retrieval as retrieval_mod
 from api.services.security.api_key_auth import ApiKeyRecord
+from api.storage import postgres as pg_store
 
 
 def _api_key() -> ApiKeyRecord:
@@ -28,8 +30,9 @@ async def test_query_negation_penalizes_unwanted_candidates(monkeypatch, _isolat
     mock_embed = AsyncMock(return_value=[[0.05] * 768])
     mock_gen = AsyncMock(return_value="Answer without oauth2.")
 
-    monkeypatch.setattr(query_module, "execute_rpc", mock_rpc)
+    monkeypatch.setattr(pg_store, "_fetch_rpc", mock_rpc)
     monkeypatch.setattr(query_module, "embed_texts", mock_embed)
+    monkeypatch.setattr(retrieval_mod, "embed_texts", mock_embed)
     monkeypatch.setattr(query_module, "generate_response", mock_gen)
 
     # Query with NOT oauth2

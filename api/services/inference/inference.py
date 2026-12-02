@@ -1,12 +1,13 @@
-"""Mode-free response generation for retrieved contexts."""
+"""Mode-free response generation, prompt context shaping, and citation enforcement."""
 import functools
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from api.config import get_settings
+from api.domain.models import ChunkHit
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,60 @@ def looks_like_abstention(answer: str) -> bool:
     return any(marker in lowered for marker in _ABSTENTION_MARKERS)
 
 
+def reorder_lost_in_the_middle(contexts: list[Any]) -> list[Any]:
+    """Reorder contexts into a U-shaped distribution to prevent lost-in-the-middle degradation.
+
+    Input ranks:  [0, 1, 2, 3, 4]
+    Output ranks: [0, 2, 4, 3, 1]
+    """
+    if len(contexts) <= 2:
+        return list(contexts)
+    reordered: list[Any] = [None] * len(contexts)
+    left = 0
+    right = len(contexts) - 1
+    for i, ctx in enumerate(contexts):
+        if i % 2 == 0:
+            reordered[left] = ctx
+            left += 1
+        else:
+            reordered[right] = ctx
+            right -= 1
+    return reordered
+
+
+def select_prompt_contexts(contexts: Sequence[Any], settings: Any) -> list[Any]:
+    """Cap prompt contexts before U-shaped reordering so tail hits do not dilute generation."""
+    selected = list(contexts)
+    prompt_cap = getattr(settings, "prompt_max_context_chunks", 5)
+    if prompt_cap and prompt_cap > 0:
+        selected = selected[:prompt_cap]
+    secret = getattr(settings, "openai_api_key", None)
+    has_primary_openai = bool(secret.get_secret_value() if hasattr(secret, "get_secret_value") else secret)
+    if not has_primary_openai and getattr(settings, "local_llm_base_url", ""):
+        local_cap = getattr(settings, "local_llm_max_context_chunks", 0)
+        if local_cap and local_cap > 0:
+            selected = selected[:local_cap]
+    return selected
+
+
+def prepare_prompt_contexts(contexts: Sequence[ChunkHit | dict[str, Any]], settings: Any) -> list[dict[str, Any]]:
+    """Convert retrieved contexts to prompt-capped, U-ordered dicts aligned with citations."""
+    selected = select_prompt_contexts(contexts, settings)
+    ordered = reorder_lost_in_the_middle(selected)
+    return [c.to_dict() if isinstance(c, ChunkHit) else c for c in ordered]
+
+
+def build_citations(ordered_contexts: Sequence[ChunkHit | dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build citations aligned with the 1-based [N] numbering passed to the LLM."""
+    out: list[dict[str, Any]] = []
+    for row in ordered_contexts:
+        if isinstance(row, ChunkHit):
+            out.append({"source": row.source_url or row.document_id or "unknown"})
+        else:
+            out.append({"source": row.get("source_url") or str(row.get("document_id") or "unknown")})
+    return out
+
+
 def _numbered_sources(contexts: list[dict[str, Any]]) -> str:
     chunks = []
     for idx, item in enumerate(contexts, 1):
@@ -58,7 +113,18 @@ def _numbered_sources(contexts: list[dict[str, Any]]) -> str:
 
 
 def _format_sources(contexts: list[dict[str, Any]], max_chunks: int | None) -> str:
-    effective = contexts[:max_chunks] if max_chunks is not None and max_chunks > 0 else contexts
+    if max_chunks is not None and max_chunks > 0 and len(contexts) > max_chunks:
+        if any("rerank_score" in c or "score" in c for c in contexts):
+            ranked = sorted(
+                contexts,
+                key=lambda c: float(c.get("rerank_score", c.get("score", 0.0)) or 0.0),
+                reverse=True,
+            )
+            effective = reorder_lost_in_the_middle(ranked[:max_chunks])
+        else:
+            effective = contexts[:max_chunks]
+    else:
+        effective = contexts
     return _numbered_sources(effective)
 
 

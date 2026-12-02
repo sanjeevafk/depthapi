@@ -10,6 +10,7 @@ from fastapi import HTTPException, UploadFile
 
 from api.routers import ingest as ingest_module
 from api.services.security.api_key_auth import ApiKeyRecord
+from api.storage import postgres as pg_store
 
 
 class _Transaction:
@@ -103,8 +104,8 @@ def _api_key() -> ApiKeyRecord:
 def mock_db(monkeypatch):
     conn = _MockConnection()
     pool = _MockPool(conn)
-    monkeypatch.setattr(ingest_module, "get_pool", lambda: pool)
-    async def fake_embed(texts):
+    monkeypatch.setattr(pg_store, "get_pool", lambda: pool)
+    async def fake_embed(texts, **_kw):
         return [[0.1] * 768 for _ in texts]
     monkeypatch.setattr(ingest_module, "embed_texts", fake_embed)
     return conn
@@ -121,7 +122,6 @@ async def test_ingest_file_markdown(mock_db):
         collection_name="docs",
         source_url="https://example.com/doc.md",
         metadata=json.dumps({"author": "Alice"}),
-        engine=None,
         _api_key=_api_key(),
     )
 
@@ -142,7 +142,6 @@ async def test_ingest_file_csv_via_anydoc(mock_db):
         collection_name="metrics",
         source_url=None,
         metadata=None,
-        engine=None,
         _api_key=_api_key(),
     )
 
@@ -168,8 +167,7 @@ async def test_ingest_file_empty_rejected(mock_db):
             collection_name=None,
             source_url=None,
             metadata=None,
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 400
@@ -187,8 +185,7 @@ async def test_ingest_file_invalid_metadata_rejected(mock_db):
             collection_name=None,
             source_url=None,
             metadata="not-json",
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 400
@@ -206,8 +203,7 @@ async def test_ingest_file_invalid_collection_uuid_rejected(mock_db):
             collection_name=None,
             source_url=None,
             metadata=None,
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 400
@@ -227,8 +223,7 @@ async def test_ingest_file_binary_unparseable_fails_415(mock_db):
             collection_name=None,
             source_url=None,
             metadata=None,
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 415
@@ -247,8 +242,7 @@ async def test_ingest_file_exceeds_size_limit_by_payload(mock_db, monkeypatch):
             collection_name=None,
             source_url=None,
             metadata=None,
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 413
@@ -267,8 +261,7 @@ async def test_ingest_file_exceeds_size_limit_by_file_size_attribute(mock_db, mo
             collection_name=None,
             source_url=None,
             metadata=None,
-            engine=None,
-            _api_key=_api_key(),
+                _api_key=_api_key(),
         )
 
     assert exc_info.value.status_code == 413

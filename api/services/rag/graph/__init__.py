@@ -6,13 +6,11 @@ from api.services.rag.graph.concept_extractor import (
     ExtractedGraph,
     extract_concepts_and_edges,
 )
-from api.services.rag.graph.router import detect_graph_hops
 
 __all__ = [
     "ChunkConceptLink",
     "Concept",
     "ConceptEdge",
     "ExtractedGraph",
-    "detect_graph_hops",
     "extract_concepts_and_edges",
 ]

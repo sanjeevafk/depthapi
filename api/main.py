@@ -9,15 +9,17 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 
-from api.adapters.pg_adapter import close_pool, init_pool
 from api.config import get_settings
 from api.routers import ingest, query
+from api.services.cache import close_client as close_cache_client
+from api.storage.postgres import close_pool, init_pool
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_pool(get_settings().database_url)
     yield
+    await close_cache_client()
     await close_pool()
 
 settings = get_settings()

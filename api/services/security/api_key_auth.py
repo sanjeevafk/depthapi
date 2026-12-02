@@ -1,13 +1,12 @@
 """API-key authentication against local PostgreSQL."""
 import hashlib
 import hmac
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from fastapi import Header, HTTPException
 
-from api.adapters.pg_adapter import fetch_one
+from api.storage.postgres import lookup_api_key
 
 
 @dataclass(frozen=True)
@@ -17,11 +16,6 @@ class ApiKeyRecord:
     is_pro: bool
     scopes: tuple[str, ...] = field(default_factory=tuple)
     expires_at: datetime | None = None
-
-
-_KEY_CACHE_TTL_SECONDS = 60.0
-_KEY_CACHE_MAX_ENTRIES = 1024
-_key_cache: dict[str, tuple[float, ApiKeyRecord]] = {}
 
 
 def _is_expired(expires_at: datetime | str | None) -> bool:
@@ -37,15 +31,7 @@ def _is_expired(expires_at: datetime | str | None) -> bool:
 
 
 async def _lookup_in_db(key_hash: str) -> ApiKeyRecord | None:
-    now = time.monotonic()
-    cached = _key_cache.get(key_hash)
-    if cached is not None:
-        cached_at, cached_record = cached
-        if now - cached_at < _KEY_CACHE_TTL_SECONDS and not _is_expired(cached_record.expires_at):
-            return cached_record
-        _key_cache.pop(key_hash, None)
-
-    row = await fetch_one("api_keys", {"key_hash": key_hash, "is_active": True})
+    row = await lookup_api_key(key_hash)
     if row is None:
         return None
     stored_hash = str(row.get("key_hash") or "")
@@ -60,11 +46,7 @@ async def _lookup_in_db(key_hash: str) -> ApiKeyRecord | None:
     plan = str(row.get("plan") or "free")
     scopes_raw = row.get("scopes") or []
     scopes = tuple(str(s) for s in scopes_raw) if isinstance(scopes_raw, (list, tuple)) else tuple()
-    record = ApiKeyRecord(str(row["id"]), plan, plan in {"pro", "enterprise"}, scopes, expires_at)
-    if len(_key_cache) >= _KEY_CACHE_MAX_ENTRIES:
-        _key_cache.clear()
-    _key_cache[key_hash] = (now, record)
-    return record
+    return ApiKeyRecord(str(row["id"]), plan, plan in {"pro", "enterprise"}, scopes, expires_at)
 
 async def verify_api_key(authorization: str | None = Header(default=None)) -> ApiKeyRecord:
     if not authorization or not authorization.lower().startswith("bearer "):

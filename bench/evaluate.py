@@ -34,8 +34,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from api.config import Settings, get_settings
 from api.services.rag.embeddings import _encode_with_local_model, get_local_transformer
-from api.services.rag.graph.router import detect_graph_hops
 from api.services.rag.reranker import get_reranker_service
+from api.services.rag.retrieval import detect_graph_hops
 from bench.prepare import BEIR_SMALL, CACHE_ROOT, _cache_key
 from scripts.benchmark_beir import bm25_tokenize, build_lexical_index
 

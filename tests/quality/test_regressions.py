@@ -35,6 +35,9 @@ must fetch the data from the origin store and populate the cache for future read
 def test_chunk_count_in_expected_range():
     chunks = chunk_markdown(SAMPLE_MARKDOWN, max_tokens=480, min_tokens=10)
     assert 2 <= len(chunks) <= 20
+    filtered = chunk_markdown(SAMPLE_MARKDOWN, max_tokens=480, min_tokens=40)
+    assert 0 < len(filtered) < len(chunks)
+    assert all(c.token_count >= 40 for c in filtered)
 
 
 def test_chunking_is_deterministic():

@@ -35,9 +35,11 @@ def test_query_endpoint_e2e_routing(
     mock_embed = AsyncMock(return_value=[[0.01] * 768])
     mock_gen = AsyncMock(return_value="Generated answer.")
 
-    with patch("api.routers.query.execute_rpc", mock_rpc), patch(
+    with patch("api.storage.postgres._fetch_rpc", mock_rpc), patch(
         "api.routers.query.embed_texts", mock_embed
-    ), patch("api.routers.query.generate_response", mock_gen):
+    ), patch("api.services.rag.retrieval.embed_texts", mock_embed), patch(
+        "api.routers.query.generate_response", mock_gen
+    ):
         payload = {"query": query_text}
         if req_hops is not None:
             payload["graph_hops"] = req_hops
