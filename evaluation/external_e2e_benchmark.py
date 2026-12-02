@@ -30,7 +30,6 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import asyncpg
-import httpx
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -398,7 +397,7 @@ async def _call_llm(
     *,
     api_mode: str,
     chat_client: Any,
-    http_client: httpx.AsyncClient | None,
+    http_client: Any,
     responses_url: str,
     llm_api_key: str,
     llm_model: str,
@@ -492,12 +491,14 @@ async def generate_and_judge(
     api_key = llm_api_key or os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "local"
 
     chat_client = None
-    http_client: httpx.AsyncClient | None = None
+    http_client: Any = None
     responses_url = llm_base_url.rstrip("/")
     if not responses_url.endswith("/responses"):
         responses_url = f"{responses_url}/responses"
 
     if mode == "responses":
+        import httpx
+
         # Meta's API gateway can stall HTTP/2 POST bodies; force HTTP/1.1 cleanly.
         limits = httpx.Limits(max_connections=max(20, concurrency * 2), max_keepalive_connections=max(10, concurrency))
         http_client = httpx.AsyncClient(http2=False, timeout=60.0, limits=limits)
