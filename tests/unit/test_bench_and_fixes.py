@@ -130,3 +130,16 @@ def test_select_prompt_contexts_respects_local_fallback_cap():
 
     s_local = SimpleNamespace(prompt_max_context_chunks=5, openai_api_key="", local_llm_base_url="http://127.0.0.1:8001/v1", local_llm_max_context_chunks=2)
     assert [c["document_id"] for c in _select_prompt_contexts(ctxs, s_local)] == ["d0", "d1"]
+
+
+def test_extract_responses_text_and_content_policy():
+    from evaluation.external_e2e_benchmark import ContentPolicyError, _extract_responses_text
+
+    payload = {
+        "output": [
+            {"type": "reasoning", "summary": []},
+            {"type": "message", "content": [{"type": "output_text", "text": "Answer [1].\nFinal answer: Paris"}]},
+        ]
+    }
+    assert _extract_responses_text(payload) == "Answer [1].\nFinal answer: Paris"
+    assert issubclass(ContentPolicyError, RuntimeError)

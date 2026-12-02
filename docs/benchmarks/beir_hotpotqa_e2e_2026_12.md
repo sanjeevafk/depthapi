@@ -121,6 +121,30 @@ Evaluated across `200` HotpotQA validation multi-hop queries + `50` unanswerable
 
 ---
 
+## 3b. Stronger Hosted Reader + `cap=5` Prompt Fix (`muse-ember-1.0`, `250q`)
+
+Re-evaluated against the cached `track_b_retrieval_cache.json` after landing `prompt_max_context_chunks = 5` (`25fa8ba` via `--apply-prompt-cap`), using Meta AI's `/v1/responses` endpoint with `muse-ember-1.0` (`reasoning.effort = "low"`, `1,364,363` generation prompt tokens, `750,924` completion tokens incl. reasoning).  
+*(Note: `2` out of `250` `closed_book` queries tripped the upstream `content_policy_violation` filter and were scored `0`; **`0`** RAG queries triggered content filtering.)*
+
+| Arm | Doc R@5 | Doc MRR@10 | EM | Token F1 | Judge Acc | Refusal (50q) | Cite Valid | Gold Cited | Avg Tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `closed_book` | `0.0000` | `0.0000` | `0.3950` | `0.4905` | `0.5450` | `0.0000` | `0.0000` | `0.0000` | `636.3` |
+| `bm25_rag` | `0.8825` | `0.9706` | `0.5550` | `0.6810` | `0.7700` | `0.9400` | **`1.0000`** | `0.8050` | `1076.0` |
+| `vanilla_dense_gemma` | `0.9325` | `0.9912` | `0.6250` | `0.7650` | **`0.8550`** | `0.9200` | `0.9900` | `0.8800` | `1093.5` |
+| `depthapi_d3_gemma` | `0.9400` | `0.9975` | `0.6100` | `0.7532` | `0.8400` | `0.9200` | **`1.0000`** | `0.8700` | `1107.5` |
+| `depthapi_d5_gemma` | **`0.9500`** | `0.9975` | **`0.6300`** | **`0.7661`** | **`0.8550`** | **`0.9400`** | **`1.0000`** | **`0.8850`** | `1106.3` |
+| `vanilla_dense_pplx` | `0.8725` | `0.9829` | `0.5650` | `0.6879` | `0.7650` | **`0.9400`** | **`1.0000`** | `0.8000` | `1144.8` |
+| `depthapi_d3_pplx` | `0.9075` | **`1.0000`** | `0.5850` | `0.7138` | `0.8050` | **`0.9400`** | `0.9950` | `0.8250` | `1149.5` |
+| `depthapi_d5_pplx` | `0.9075` | **`1.0000`** | `0.6100` | `0.7269` | `0.8000` | **`0.9400`** | **`1.0000`** | `0.8400` | `1147.4` |
+
+### Takeaways from `Qwen3.5-4B` -> `muse-ember-1.0` + `cap=5`
+
+- **`depthapi_d5_gemma` takes #1 overall:** With `prompt_max_context_chunks = 5` eliminating tail distractor bloat (`1106.3` vs `1093.5` avg tokens on `vanilla_dense_gemma`), `depthapi_d5_gemma` led **all 8 arms** on **EM (`0.6300`)**, **Token F1 (`0.7661`)**, **Doc R@5 (`0.9500`)**, **Gold Cited (`0.8850`)**, **Cite Valid (`1.0000`)**, and **Judge Acc (`0.8550`, `+31.0 pp` over `closed_book`, `+8.5 pp` over `bm25_rag`)** alongside **`94%` unanswerable refusal accuracy**.
+- **Consistent DepthAPI lift on `pplx` too:** Over `vanilla_dense_pplx`, `depthapi_d5_pplx` gained **`+4.5 pp` EM** (`0.5650 -> 0.6100`), **`+3.9 pp` Token F1**, and **`+3.5 pp` Judge Acc** (`0.7650 -> 0.8000`, `depthapi_d3_pplx` `0.8050`).
+- **Context cap impact:** Generation prompt input tokens across all 8 arms dropped from **`1,655,957`** (uncapped) to **`1,364,363`** (`-17.6%` overall, `-28%` context tokens on `d3`/`d5` Gemma).
+
+---
+
 ## 4. Live HTTP `/api/query` End-to-End Smoke Test (`20q`)
 
 Checked against live FastAPI (`uvicorn api.main:app`) wired to PostgreSQL `depthapi_gemma` and `Qwen/Qwen3.5-4B`:

@@ -30,6 +30,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import asyncpg
+import httpx
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -39,7 +40,7 @@ if str(REPO_ROOT) not in sys.path:
 from api.adapters import pg_adapter
 from api.config import get_settings
 from api.routers.ingest import _chunk_document, _store_document
-from api.routers.query import QueryRequest, _retrieve
+from api.routers.query import QueryRequest, _retrieve, _select_prompt_contexts
 from api.services.inference.inference import (
     _citation_system_prompt,
     _numbered_sources,
@@ -376,6 +377,100 @@ async def _embed_query_direct(text: str) -> list[str]:
     return await embed_texts([text], is_query=True)
 
 
+def _extract_responses_text(payload: dict[str, Any]) -> str:
+    """Extract assistant message text from an OpenAI Responses API payload."""
+    parts: list[str] = []
+    for item in payload.get("output", []) or []:
+        if item.get("type") != "message":
+            continue
+        for block in item.get("content", []) or []:
+            text = block.get("text")
+            if text:
+                parts.append(text)
+    return "\n".join(parts).strip() or str(payload.get("output_text") or "")
+
+
+class ContentPolicyError(RuntimeError):
+    """Raised immediately when upstream API filters a prompt with HTTP 400 content_policy_violation."""
+
+
+async def _call_llm(
+    *,
+    api_mode: str,
+    chat_client: Any,
+    http_client: httpx.AsyncClient | None,
+    responses_url: str,
+    llm_api_key: str,
+    llm_model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    json_mode: bool = False,
+) -> tuple[str, int, int]:
+    """Call either Chat Completions or Responses API with retry handling."""
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            if api_mode == "responses":
+                assert http_client is not None
+                body: dict[str, Any] = {
+                    "model": llm_model,
+                    "input": [{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
+                    "temperature": 0.0,
+                    "max_output_tokens": max_tokens,
+                    "stream": False,
+                }
+                if system_prompt:
+                    body["instructions"] = system_prompt
+                if reasoning_effort:
+                    body["reasoning"] = {"effort": reasoning_effort}
+                r = await http_client.post(
+                    responses_url,
+                    headers={"Authorization": f"Bearer {llm_api_key}", "Content-Type": "application/json"},
+                    json=body,
+                )
+                if r.status_code == 400 and "content_policy_violation" in r.text:
+                    raise ContentPolicyError(r.text[:200])
+                if r.status_code in (429, 500, 502, 503, 504):
+                    raise RuntimeError(f"Transient HTTP {r.status_code}: {r.text[:200]}")
+                r.raise_for_status()
+                data = r.json()
+                usage = data.get("usage") or {}
+                return (
+                    strip_thinking_blocks(_extract_responses_text(data)),
+                    int(usage.get("input_tokens") or 0),
+                    int(usage.get("output_tokens") or 0),
+                )
+
+            assert chat_client is not None
+            kwargs: dict[str, Any] = {
+                "model": llm_model,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "messages": (
+                    [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+                    if system_prompt
+                    else [{"role": "user", "content": user_prompt}]
+                ),
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+            }
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            resp = await chat_client.chat.completions.create(**kwargs)
+            txt = strip_thinking_blocks(resp.choices[0].message.content or "")
+            pt = int((resp.usage.prompt_tokens if resp.usage else 0) or 0)
+            ct = int((resp.usage.completion_tokens if resp.usage else 0) or 0)
+            return txt, pt, ct
+        except ContentPolicyError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3:
+                await asyncio.sleep(1.5 * (2**attempt))
+    raise RuntimeError(f"LLM call failed after 4 attempts: {last_exc}") from last_exc
+
+
 async def generate_and_judge(
     *,
     queries: list[dict[str, Any]],
@@ -384,12 +479,35 @@ async def generate_and_judge(
     llm_model: str,
     checkpoint_path: Path,
     concurrency: int = 8,
+    llm_api_key: str = "",
+    api_mode: str = "auto",
+    reasoning_effort: str = "low",
+    apply_prompt_cap: bool = False,
+    arm_filter: set[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Phase 3 & 4: Generate answers + run Qwen3.5-4B judge against gold answers."""
-    from openai import AsyncOpenAI
+    """Phase 3 & 4: Generate answers + run LLM judge against gold answers."""
+    mode = api_mode
+    if mode == "auto":
+        mode = "responses" if ("/responses" in llm_base_url or "api.meta.ai" in llm_base_url) else "chat"
+    api_key = llm_api_key or os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "local"
 
-    client = AsyncOpenAI(base_url=llm_base_url, api_key="local", timeout=180.0)
+    chat_client = None
+    http_client: httpx.AsyncClient | None = None
+    responses_url = llm_base_url.rstrip("/")
+    if not responses_url.endswith("/responses"):
+        responses_url = f"{responses_url}/responses"
+
+    if mode == "responses":
+        # Meta's API gateway can stall HTTP/2 POST bodies; force HTTP/1.1 cleanly.
+        limits = httpx.Limits(max_connections=max(20, concurrency * 2), max_keepalive_connections=max(10, concurrency))
+        http_client = httpx.AsyncClient(http2=False, timeout=60.0, limits=limits)
+    else:
+        from openai import AsyncOpenAI
+
+        chat_client = AsyncOpenAI(base_url=llm_base_url, api_key=api_key, timeout=180.0)
+
     q_by_id = {q["id"]: q for q in queries}
+    settings = get_settings()
 
     # Build arm map including closed-book
     arms: dict[str, list[dict[str, Any]]] = {
@@ -407,6 +525,8 @@ async def generate_and_judge(
         ],
         **retrieval_out,
     }
+    if arm_filter:
+        arms = {k: v for k, v in arms.items() if k in arm_filter}
 
     existing: dict[tuple[str, str], dict[str, Any]] = {}
     if checkpoint_path.exists():
@@ -419,6 +539,8 @@ async def generate_and_judge(
     sem = asyncio.Semaphore(max(1, concurrency))
     final_arms: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     write_lock = asyncio.Lock()
+    gen_max_tok = 1024 if mode == "responses" else 128
+    judge_max_tok = 512 if mode == "responses" else 96
 
     async def _run_one(arm: str, row: dict[str, Any]) -> dict[str, Any]:
         qid = row["id"]
@@ -427,10 +549,13 @@ async def generate_and_judge(
 
         q = q_by_id[qid]
         ordered = row["ordered_contexts"]
+        if apply_prompt_cap and row.get("contexts"):
+            ordered = reorder_lost_in_the_middle(_select_prompt_contexts(row["contexts"], settings))
         conf = row["confidence"]
         prompt_tokens = 0
         completion_tokens = 0
 
+        content_filtered = False
         if conf == "insufficient" and arm != "closed_book":
             raw_ans = "I could not find sufficient matching documentation in your collection to answer this query reliably.\nFinal answer: I don't know"
         else:
@@ -444,62 +569,84 @@ async def generate_and_judge(
                 )
                 usr_p = f"Question: {q['question']}\n\nKnowledge:\n{_numbered_sources(ordered)}"
 
-            async with sem:
-                resp = await client.chat.completions.create(
-                    model=llm_model,
-                    temperature=0.0,
-                    max_tokens=128,
-                    messages=[
-                        {"role": "system", "content": sys_p},
-                        {"role": "user", "content": usr_p},
-                    ],
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-                )
-            raw_ans = strip_thinking_blocks(resp.choices[0].message.content or "")
-            if resp.usage:
-                prompt_tokens = resp.usage.prompt_tokens or 0
-                completion_tokens = resp.usage.completion_tokens or 0
+            try:
+                async with sem:
+                    raw_ans, prompt_tokens, completion_tokens = await _call_llm(
+                        api_mode=mode,
+                        chat_client=chat_client,
+                        http_client=http_client,
+                        responses_url=responses_url,
+                        llm_api_key=api_key,
+                        llm_model=llm_model,
+                        system_prompt=sys_p,
+                        user_prompt=usr_p,
+                        max_tokens=gen_max_tok,
+                        reasoning_effort=reasoning_effort,
+                    )
+            except ContentPolicyError as exc:
+                content_filtered = True
+                raw_ans = f"FILTERED: {exc}\nFinal answer: "
+                print(f"[WARN] content_policy_violation gen arm={arm} qid={qid}", flush=True)
 
         final_ans = _extract_final_answer(raw_ans)
-        em, f1 = (0.0, 0.0) if q["unanswerable"] else compute_em_f1(final_ans, q["answer"])
-        refused = _is_refusal(raw_ans, conf)
+        em, f1 = (0.0, 0.0) if (q["unanswerable"] or content_filtered) else compute_em_f1(final_ans, q["answer"])
+        refused = False if content_filtered else _is_refusal(raw_ans, conf)
 
         # Judge on answerable questions
         judge_correct = None
         if not q["unanswerable"]:
-            judge_prompt = (
-                'Return strict JSON only: {"correct": 0 or 1, "reason": "brief"}.\n'
-                f"Question: {q['question']}\nGold Answer: {q['answer']}\nModel Answer: {final_ans}"
-            )
-            async with sem:
-                jresp = await client.chat.completions.create(
-                    model=llm_model,
-                    temperature=0.0,
-                    max_tokens=96,
-                    response_format={"type": "json_object"},
-                    messages=[{"role": "user", "content": judge_prompt}],
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            if content_filtered:
+                judge_correct = 0
+            else:
+                judge_prompt = (
+                    'Return strict JSON only: {"correct": 0 or 1, "reason": "brief"}.\n'
+                    f"Question: {q['question']}\nGold Answer: {q['answer']}\nModel Answer: {final_ans}"
                 )
-            jtxt = strip_thinking_blocks(jresp.choices[0].message.content or "{}")
-            try:
-                judge_correct = int(json.loads(jtxt).get("correct", 0))
-            except Exception:
-                m_json = re.search(r"\{[^{}]*\}", jtxt, flags=re.DOTALL)
-                if m_json:
+                try:
+                    async with sem:
+                        jtxt, _, _ = await _call_llm(
+                            api_mode=mode,
+                            chat_client=chat_client,
+                            http_client=http_client,
+                            responses_url=responses_url,
+                            llm_api_key=api_key,
+                            llm_model=llm_model,
+                            system_prompt="",
+                            user_prompt=judge_prompt,
+                            max_tokens=judge_max_tok,
+                            reasoning_effort=reasoning_effort,
+                            json_mode=True,
+                        )
                     try:
-                        judge_correct = int(json.loads(m_json.group(0)).get("correct", 0))
+                        judge_correct = int(json.loads(jtxt).get("correct", 0))
                     except Exception:
-                        judge_correct = 1 if f1 >= 0.5 else 0
-                else:
+                        m_json = re.search(r"\{[^{}]*\}", jtxt, flags=re.DOTALL)
+                        if m_json:
+                            try:
+                                judge_correct = int(json.loads(m_json.group(0)).get("correct", 0))
+                            except Exception:
+                                judge_correct = 1 if f1 >= 0.5 else 0
+                        else:
+                            judge_correct = 1 if f1 >= 0.5 else 0
+                except ContentPolicyError:
                     judge_correct = 1 if f1 >= 0.5 else 0
 
-        # Citation grounding check
+        # Citation grounding check (index 1..len(ordered) aligned to what was shown in prompt)
         cited_nums = [int(m) for m in re.findall(r"\[(\d+)\]", raw_ans)]
         valid_cites = [n for n in cited_nums if 1 <= n <= len(ordered)]
-        cite_valid_rate = (len(valid_cites) / len(cited_nums)) if cited_nums else (1.0 if refused else 0.0)
+        cite_valid_rate = (
+            0.0
+            if content_filtered
+            else ((len(valid_cites) / len(cited_nums)) if cited_nums else (1.0 if refused else 0.0))
+        )
         gold_set = set(q["gold_titles"])
+        ctx_id_to_title = {
+            str(c.get("document_id") or ""): t for c, t in zip(row.get("contexts", []), row.get("retrieved_ids", []))
+        }
         gold_cited = any(
-            (row["retrieved_ids"][n - 1] in gold_set if n - 1 < len(row["retrieved_ids"]) else False)
+            (ctx_id_to_title.get(str(ordered[n - 1].get("document_id") or ""), ordered[n - 1].get("document_id")) in gold_set)
+            if n - 1 < len(ordered)
+            else False
             for n in valid_cites
         )
 
@@ -532,6 +679,7 @@ async def generate_and_judge(
             "rerank_applied": bool(row["metadata"].get("rerank_applied", False)),
             "graph_hops": int(row["metadata"].get("graph_hops", 0) or 0),
             "confidence": conf,
+            "content_filtered": content_filtered,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
         }
@@ -540,19 +688,26 @@ async def generate_and_judge(
                 f.write(json.dumps(out_row) + "\n")
         return out_row
 
-    for arm, arm_rows in arms.items():
-        filtered_rows = [r for r in arm_rows if r["id"] in q_by_id]
-        print(f"[Track B Gen+Judge] Running arm={arm} ({len(filtered_rows)} queries)...", flush=True)
-        arm_results: list[dict[str, Any]] = []
-        for start in range(0, len(filtered_rows), 24):
-            chunk = filtered_rows[start : start + 24]
-            arm_results.extend(await asyncio.gather(*(_run_one(arm, r) for r in chunk)))
-        final_arms[arm] = arm_results
+    try:
+        for arm, arm_rows in arms.items():
+            filtered_rows = [r for r in arm_rows if r["id"] in q_by_id]
+            print(f"[Track B Gen+Judge] Running arm={arm} ({len(filtered_rows)} queries)...", flush=True)
+            arm_results: list[dict[str, Any]] = []
+            for start in range(0, len(filtered_rows), 24):
+                chunk = filtered_rows[start : start + 24]
+                arm_results.extend(await asyncio.gather(*(_run_one(arm, r) for r in chunk)))
+            final_arms[arm] = arm_results
+    finally:
+        if http_client is not None:
+            await http_client.aclose()
 
     return final_arms
 
 
-def summarize_and_save(final_arms: dict[str, list[dict[str, Any]]]) -> None:
+def summarize_and_save(
+    final_arms: dict[str, list[dict[str, Any]]],
+    report_prefix: str = "external_e2e_comparison",
+) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     table: dict[str, dict[str, Any]] = {}
     md_lines = [
@@ -592,8 +747,8 @@ def summarize_and_save(final_arms: dict[str, list[dict[str, Any]]]) -> None:
             f"{stats['p50_ms']:.1f} | {stats['p95_ms']:.1f} | {stats['avg_tokens']:.0f} |"
         )
 
-    (OUT_DIR / "external_e2e_comparison.json").write_text(json.dumps(table, indent=2), encoding="utf-8")
-    (OUT_DIR / "external_e2e_comparison.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    (OUT_DIR / f"{report_prefix}.json").write_text(json.dumps(table, indent=2), encoding="utf-8")
+    (OUT_DIR / f"{report_prefix}.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     print("\n".join(md_lines))
 
 
@@ -602,6 +757,13 @@ def main() -> None:
     parser.add_argument("--db-base-url", default="postgresql://depthapi:depthapi@127.0.0.1:5432")
     parser.add_argument("--llm-base-url", default="http://127.0.0.1:8001/v1")
     parser.add_argument("--llm-model", default="Qwen/Qwen3.5-4B")
+    parser.add_argument("--llm-api-key", default="")
+    parser.add_argument("--api-mode", choices=["auto", "chat", "responses"], default="auto")
+    parser.add_argument("--reasoning-effort", default="low")
+    parser.add_argument("--apply-prompt-cap", action="store_true")
+    parser.add_argument("--checkpoint-path", default="")
+    parser.add_argument("--report-prefix", default="external_e2e_comparison")
+    parser.add_argument("--arms", default="", help="Optional comma-separated subset of arms")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--limit-queries", type=int, default=0)
     parser.add_argument("--retrieval-only", action="store_true")
@@ -626,7 +788,8 @@ def main() -> None:
         print("Retrieval phase complete ->", retrieval_cache)
         return
 
-    ckpt = OUT_DIR / "track_b_gen_checkpoint.jsonl"
+    ckpt = Path(args.checkpoint_path) if args.checkpoint_path else (OUT_DIR / "track_b_gen_checkpoint.jsonl")
+    arm_filter = {a.strip() for a in args.arms.split(",") if a.strip()} or None
     final_arms = asyncio.run(
         generate_and_judge(
             queries=queries,
@@ -635,9 +798,14 @@ def main() -> None:
             llm_model=args.llm_model,
             checkpoint_path=ckpt,
             concurrency=args.concurrency,
+            llm_api_key=args.llm_api_key,
+            api_mode=args.api_mode,
+            reasoning_effort=args.reasoning_effort,
+            apply_prompt_cap=args.apply_prompt_cap,
+            arm_filter=arm_filter,
         )
     )
-    summarize_and_save(final_arms)
+    summarize_and_save(final_arms, report_prefix=args.report_prefix)
 
 
 if __name__ == "__main__":
